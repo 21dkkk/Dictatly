@@ -5,6 +5,7 @@ Faster-Whisper model selection, floating HUD, and optional AI text cleanup.
 """
 
 import math
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -26,6 +27,7 @@ from ..core.audio import AudioRecorder
 from ..core.security import encrypt_secret, decrypt_secret
 from ..core.autostart import is_autostart_enabled, set_autostart, create_shortcuts
 from ..engine.ai_cleaner import AICleaner
+from ..engine.cloud_transcriber import CloudTranscriber
 from .hud import CapsulePreviewCanvas, HUDState
 from .icons import get_svg_icon
 
@@ -60,6 +62,7 @@ class KeycapButton(QPushButton):
         self.theme = theme
         self.is_recording = False
         self.pulse_phase = 0.0
+        self.recording_prompt = "Нажмите клавишу..."
 
         self.setFixedHeight(28)
         self.setMinimumWidth(115)
@@ -77,6 +80,11 @@ class KeycapButton(QPushButton):
     def set_theme(self, theme: str):
         self.theme = theme
         self.update()
+
+    def set_recording_prompt(self, prompt: str):
+        self.recording_prompt = prompt
+        if self.is_recording:
+            self.update()
 
     def set_recording(self, recording: bool):
         self.is_recording = recording
@@ -113,7 +121,7 @@ class KeycapButton(QPushButton):
 
             painter.setPen(QColor(255, 255, 255))
             painter.setFont(QFont("-apple-system", 9, QFont.DemiBold))
-            painter.drawText(rect, Qt.AlignCenter, "Нажмите клавишу...")
+            painter.drawText(rect, Qt.AlignCenter, self.recording_prompt)
             return
 
         if self.theme == "dark":
@@ -237,12 +245,15 @@ class SettingsWindow(QWidget):
     restart_service_requested = Signal()
     preview_hud_requested = Signal(str)
     mic_level_signal = Signal(float)
+    ai_test_finished_signal = Signal(bool, str)
+    asr_test_finished_signal = Signal(bool, str)
 
     def __init__(self, config: AppConfig, hotkey_mgr: GlobalHotkeyManager):
         super().__init__()
         self.config = config
         self.hotkey_mgr = hotkey_mgr
         self.current_recording_target = None
+        self._active_recording_btn: Optional[KeycapButton] = None
         self._mic_test_stream = None
         self.setAttribute(Qt.WA_StyledBackground, True)
 
@@ -253,10 +264,12 @@ class SettingsWindow(QWidget):
             self.setWindowIcon(QIcon(str(icon_path)))
 
         self.setMinimumSize(540, 680)
-        self.resize(560, 710)
+        self.resize(560, 720)
 
         self._init_ui()
         self.mic_level_signal.connect(self.meter_mic.set_level)
+        self.ai_test_finished_signal.connect(self._on_ai_test_finished)
+        self.asr_test_finished_signal.connect(self._on_asr_test_finished)
         self.combo_mic.currentIndexChanged.connect(lambda: self._start_mic_test_stream() if self.isVisible() else None)
         self.retranslate_ui()
 
@@ -313,6 +326,15 @@ class SettingsWindow(QWidget):
             theme=theme
         )
         card_hk_layout.addWidget(hk_hist_w)
+        card_hk_layout.addWidget(self._create_divider(theme))
+
+        # Hotkey Cycle Dictation Language
+        hk_lang_w, self.lbl_hk_lang_cycle, self.hint_hk_lang_cycle = self._create_hotkey_row(
+            combo_val=self.config.get("hotkey_lang_cycle", "VK_RMENU+VK_RSHIFT"),
+            target="lang_cycle",
+            theme=theme
+        )
+        card_hk_layout.addWidget(hk_lang_w)
         body_layout.addWidget(self.card_hotkeys)
 
         # === Card 2: Режим записи и поведение (Behavior & Mode) ===
@@ -526,7 +548,7 @@ class SettingsWindow(QWidget):
         card_a_layout.addLayout(export_row)
         body_layout.addWidget(self.card_audio)
 
-        # === Card 4: Локальное распознавание (ASR Engine) ===
+        # === Card 4: Распознавание речи (Hybrid Cloud / Local ASR) ===
         self.hdr_model = self._create_section_header("")
         body_layout.addWidget(self.hdr_model)
 
@@ -535,37 +557,150 @@ class SettingsWindow(QWidget):
         card_m_layout.setContentsMargins(16, 12, 16, 12)
         card_m_layout.setSpacing(12)
 
+        # ASR Mode selector
+        asr_mode_row = QHBoxLayout()
+        self.lbl_asr_mode = QLabel()
+        self.combo_asr_mode = QComboBox()
+        self.combo_asr_mode.setMaximumWidth(280)
+        self.combo_asr_mode.addItem("", "auto")
+        self.combo_asr_mode.addItem("", "cloud")
+        self.combo_asr_mode.addItem("", "local")
+        am_idx = self.combo_asr_mode.findData(self.config.get("asr_mode", "auto"))
+        if am_idx >= 0:
+            self.combo_asr_mode.setCurrentIndex(am_idx)
+        self.combo_asr_mode.currentIndexChanged.connect(self._on_asr_mode_changed)
+        asr_mode_row.addWidget(self.lbl_asr_mode)
+        asr_mode_row.addStretch()
+        asr_mode_row.addWidget(self.combo_asr_mode)
+        card_m_layout.addLayout(asr_mode_row)
+
+        # Cloud ASR container (Groq Free, 0 MB)
+        self.asr_cloud_container = QWidget()
+        cloud_vbox = QVBoxLayout(self.asr_cloud_container)
+        cloud_vbox.setContentsMargins(0, 0, 0, 0)
+        cloud_vbox.setSpacing(8)
+
+        self.lbl_asr_cloud_hint = QLabel()
+        self.lbl_asr_cloud_hint.setStyleSheet("color: #86868B; font-size: 11px;")
+        self.lbl_asr_cloud_hint.setWordWrap(True)
+        cloud_vbox.addWidget(self.lbl_asr_cloud_hint)
+
+        cloud_model_row = QHBoxLayout()
+        self.lbl_asr_cloud_model = QLabel()
+        self.combo_asr_cloud_model = QComboBox()
+        self.combo_asr_cloud_model.setMaximumWidth(280)
+        self.combo_asr_cloud_model.addItem("whisper-large-v3 (Best RU/PL/UK)", "whisper-large-v3")
+        self.combo_asr_cloud_model.addItem("whisper-large-v3-turbo (Fastest)", "whisper-large-v3-turbo")
+        cm_idx = self.combo_asr_cloud_model.findData(self.config.get("asr_cloud_model", "whisper-large-v3"))
+        if cm_idx >= 0:
+            self.combo_asr_cloud_model.setCurrentIndex(cm_idx)
+        cloud_model_row.addWidget(self.lbl_asr_cloud_model)
+        cloud_model_row.addStretch()
+        cloud_model_row.addWidget(self.combo_asr_cloud_model)
+        cloud_vbox.addLayout(cloud_model_row)
+
+        cloud_url_row = QHBoxLayout()
+        self.lbl_asr_url = QLabel()
+        self.txt_asr_url = QLineEdit(self.config.get("asr_cloud_base_url", "https://api.groq.com/openai/v1"))
+        cloud_url_row.addWidget(self.lbl_asr_url)
+        cloud_url_row.addWidget(self.txt_asr_url, 1)
+        cloud_vbox.addLayout(cloud_url_row)
+
+        cloud_key_row = QHBoxLayout()
+        self.lbl_asr_key = QLabel()
+        self.txt_asr_key = QLineEdit()
+        self.txt_asr_key.setEchoMode(QLineEdit.Password)
+        asr_key_dec = decrypt_secret(self.config.get("asr_api_key_encrypted", ""))
+        if asr_key_dec:
+            self.txt_asr_key.setText(asr_key_dec)
+        self.btn_test_asr_conn = QPushButton()
+        self.btn_test_asr_conn.clicked.connect(self._test_asr_connection)
+        cloud_key_row.addWidget(self.lbl_asr_key)
+        cloud_key_row.addWidget(self.txt_asr_key, 1)
+        cloud_key_row.addWidget(self.btn_test_asr_conn)
+        cloud_vbox.addLayout(cloud_key_row)
+
+        self.lbl_asr_conn_status = QLabel("")
+        self.lbl_asr_conn_status.setStyleSheet("font-size: 11px;")
+        cloud_vbox.addWidget(self.lbl_asr_conn_status)
+        card_m_layout.addWidget(self.asr_cloud_container)
+
+        # Local Whisper model container
+        self.asr_local_container = QWidget()
+        local_vbox = QVBoxLayout(self.asr_local_container)
+        local_vbox.setContentsMargins(0, 0, 0, 0)
+        local_vbox.setSpacing(8)
         m_row = QHBoxLayout()
         self.lbl_model = QLabel()
         self.combo_model = QComboBox()
         self.combo_model.setMaximumWidth(280)
-        self.combo_model.addItem("large-v3-turbo (Fast & Accurate)", "large-v3-turbo")
-        self.combo_model.addItem("small (Lightweight)", "small")
-        self.combo_model.addItem("base (Minimal)", "base")
+        self.combo_model.addItem("small (~245 MB, Lightweight)", "small")
+        self.combo_model.addItem("base (~145 MB, Minimal)", "base")
+        self.combo_model.addItem("large-v3-turbo (~1.6 GB, Max Local)", "large-v3-turbo")
         midx = self.combo_model.findData(self.config["whisper_model"])
         if midx >= 0:
             self.combo_model.setCurrentIndex(midx)
         m_row.addWidget(self.lbl_model)
         m_row.addStretch()
         m_row.addWidget(self.combo_model)
-        card_m_layout.addLayout(m_row)
+        local_vbox.addLayout(m_row)
+        card_m_layout.addWidget(self.asr_local_container)
+
+        self._on_asr_mode_changed(self.combo_asr_mode.currentIndex())
 
         card_m_layout.addWidget(self._create_divider(theme))
 
         lang_row = QHBoxLayout()
         self.lbl_dict_lang = QLabel()
         self.combo_dict_lang = QComboBox()
-        self.combo_dict_lang.setMaximumWidth(160)
+        self.combo_dict_lang.setMaximumWidth(220)
         self.combo_dict_lang.addItem("", "auto")
         self.combo_dict_lang.addItem("", "ru")
         self.combo_dict_lang.addItem("", "en")
+        self.combo_dict_lang.addItem("", "pl")
+        self.combo_dict_lang.addItem("", "uk")
         lidx = self.combo_dict_lang.findData(self.config["dictation_language"])
         if lidx >= 0:
             self.combo_dict_lang.setCurrentIndex(lidx)
+        self.combo_dict_lang.currentIndexChanged.connect(self._on_dict_lang_changed)
         lang_row.addWidget(self.lbl_dict_lang)
         lang_row.addStretch()
         lang_row.addWidget(self.combo_dict_lang)
         card_m_layout.addLayout(lang_row)
+
+        # Active auto-detect language pool (RU / EN / PL / UK)
+        self.auto_lang_container = QWidget()
+        auto_lang_vbox = QVBoxLayout(self.auto_lang_container)
+        auto_lang_vbox.setContentsMargins(0, 2, 0, 0)
+        auto_lang_vbox.setSpacing(6)
+
+        self.lbl_auto_langs = QLabel()
+        self.lbl_auto_langs.setStyleSheet("font-size: 12px; color: #A1A1A6; font-weight: 500;")
+        auto_lang_vbox.addWidget(self.lbl_auto_langs)
+
+        lang_checks_row = QHBoxLayout()
+        lang_checks_row.setSpacing(14)
+        active_auto = set(self.config.get("auto_languages", ["ru", "en", "pl", "uk"]) or [])
+        self.chk_lang_ru = QCheckBox("Русский (RU)")
+        self.chk_lang_ru.setChecked("ru" in active_auto)
+        self.chk_lang_en = QCheckBox("English (EN)")
+        self.chk_lang_en.setChecked("en" in active_auto)
+        self.chk_lang_pl = QCheckBox("Polski (PL)")
+        self.chk_lang_pl.setChecked("pl" in active_auto)
+        self.chk_lang_uk = QCheckBox("Українська (UK)")
+        self.chk_lang_uk.setChecked("uk" in active_auto)
+        for chk in (self.chk_lang_ru, self.chk_lang_en, self.chk_lang_pl, self.chk_lang_uk):
+            lang_checks_row.addWidget(chk)
+        lang_checks_row.addStretch()
+        auto_lang_vbox.addLayout(lang_checks_row)
+
+        self.hint_auto_langs = QLabel()
+        self.hint_auto_langs.setStyleSheet("color: #86868B; font-size: 11px;")
+        self.hint_auto_langs.setWordWrap(True)
+        auto_lang_vbox.addWidget(self.hint_auto_langs)
+
+        card_m_layout.addWidget(self.auto_lang_container)
+        self.auto_lang_container.setVisible(self.combo_dict_lang.currentData() == "auto")
         body_layout.addWidget(self.card_model)
 
         # === Card 5: Внешний вид (HUD) ===
@@ -752,6 +887,8 @@ class SettingsWindow(QWidget):
         self.hint_hk_alt.setText(t("hotkey_alt_hint", lang))
         self.lbl_hk_history.setText(t("hotkey_history", lang) + ":")
         self.hint_hk_history.setText(t("hotkey_history_hint", lang))
+        self.lbl_hk_lang_cycle.setText(t("hotkey_lang_cycle", lang) + ":")
+        self.hint_hk_lang_cycle.setText(t("hotkey_lang_cycle_hint", lang))
 
         # Behavior & Mode
         self.hdr_behavior.setText(t("behavior_section", lang))
@@ -794,12 +931,32 @@ class SettingsWindow(QWidget):
         self.lbl_export.setText(t("export_folder", lang) + ":")
         self.btn_browse.setText(t("choose_folder", lang))
 
-        # Model
+        # Model & Engine
+        self.lbl_asr_mode.setText(t("asr_mode", lang) + ":")
+        self.combo_asr_mode.setItemText(0, t("asr_mode_auto", lang))
+        self.combo_asr_mode.setItemText(1, t("asr_mode_cloud", lang))
+        self.combo_asr_mode.setItemText(2, t("asr_mode_local", lang))
+        self.lbl_asr_cloud_hint.setText(t("asr_cloud_hint", lang))
+        self.lbl_asr_cloud_model.setText(t("asr_cloud_model", lang) + ":")
+        self.lbl_asr_url.setText(t("api_base_url", lang) + ":")
+        self.lbl_asr_key.setText(t("api_key", lang) + ":")
+        self.btn_test_asr_conn.setText(t("test_connection", lang))
         self.lbl_model.setText(t("model_name", lang) + ":")
         self.lbl_dict_lang.setText(t("dictation_language", lang) + ":")
         self.combo_dict_lang.setItemText(0, t("lang_auto", lang))
         self.combo_dict_lang.setItemText(1, t("lang_ru", lang))
         self.combo_dict_lang.setItemText(2, t("lang_en", lang))
+        self.combo_dict_lang.setItemText(3, t("lang_pl", lang))
+        self.combo_dict_lang.setItemText(4, t("lang_uk", lang))
+        self.lbl_auto_langs.setText(t("auto_languages_label", lang))
+        self.hint_auto_langs.setText(t("auto_languages_hint", lang))
+
+        # Hotkey capture prompts
+        prompt_txt = t("press_key_short", lang)
+        for target in ("main", "alt", "history", "lang_cycle"):
+            btn = getattr(self, f"btn_hotkey_{target}", None)
+            if btn:
+                btn.set_recording_prompt(prompt_txt)
 
         # HUD
         self.hdr_hud.setText(t("hud_section", lang))
@@ -867,12 +1024,33 @@ class SettingsWindow(QWidget):
         l.addWidget(hint_lbl)
         return w, title_lbl, hint_lbl
 
+    def _on_asr_mode_changed(self, idx: int):
+        mode = self.combo_asr_mode.currentData()
+        if hasattr(self, "asr_cloud_container"):
+            self.asr_cloud_container.setVisible(mode in ("auto", "cloud"))
+        if hasattr(self, "asr_local_container"):
+            self.asr_local_container.setVisible(mode in ("auto", "local"))
+
+    def _on_dict_lang_changed(self, idx: int):
+        if hasattr(self, "auto_lang_container"):
+            self.auto_lang_container.setVisible(self.combo_dict_lang.currentData() == "auto")
+
+    def _cancel_hotkey_recording(self):
+        """Cancel any active hotkey capture safely so global hotkeys never remain blocked."""
+        self.hotkey_mgr.is_recording_new_hotkey = False
+        self.hotkey_mgr.on_hotkey_recorded = None
+        if self._active_recording_btn is not None:
+            self._active_recording_btn.set_recording(False)
+            self._active_recording_btn = None
+        self.current_recording_target = None
+
     def _start_recording_hotkey(self, target: str, keycap: KeycapButton):
+        self._cancel_hotkey_recording()
         self.current_recording_target = target
+        self._active_recording_btn = keycap
         keycap.set_recording(True)
 
         def on_recorded(combo: str):
-            setattr(self, f"val_hotkey_{target}", combo)
             QTimer.singleShot(0, lambda: self._finish_recording_hotkey(target, combo, keycap))
 
         self.hotkey_mgr.on_hotkey_recorded = on_recorded
@@ -881,13 +1059,45 @@ class SettingsWindow(QWidget):
     def _finish_recording_hotkey(self, target: str, combo: str, keycap: KeycapButton):
         self.hotkey_mgr.is_recording_new_hotkey = False
         self.hotkey_mgr.on_hotkey_recorded = None
-        keycap.set_combo(combo)
+        if "VK_ESCAPE" not in combo.split("+"):
+            setattr(self, f"val_hotkey_{target}", combo)
+            keycap.set_combo(combo)
         keycap.set_recording(False)
+        self._active_recording_btn = None
+        self.current_recording_target = None
 
     def _browse_export_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Выбор папки", self.txt_export_folder.text())
+        lang = self.config["interface_language"]
+        folder = QFileDialog.getExistingDirectory(self, t("choose_folder_title", lang), self.txt_export_folder.text())
         if folder:
             self.txt_export_folder.setText(folder)
+
+    def _test_asr_connection(self):
+        lang = self.config["interface_language"]
+        url = self.txt_asr_url.text().strip()
+        model = self.combo_asr_cloud_model.currentData()
+        key = self.txt_asr_key.text().strip() or self.txt_ai_key.text().strip()
+
+        self.btn_test_asr_conn.setEnabled(False)
+        self.lbl_asr_conn_status.setText(t("checking_connection", lang))
+        self.lbl_asr_conn_status.setStyleSheet("color: #86868B; font-size: 11px;")
+
+        def worker():
+            client = CloudTranscriber(base_url=url, model=model, api_key=key)
+            ok, msg = client.test_connection()
+            self.asr_test_finished_signal.emit(ok, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_asr_test_finished(self, ok: bool, msg: str):
+        lang = self.config["interface_language"]
+        self.btn_test_asr_conn.setEnabled(True)
+        if ok:
+            self.lbl_asr_conn_status.setText(t("connection_ok", lang))
+            self.lbl_asr_conn_status.setStyleSheet("color: #34C759; font-weight: 500; font-size: 11px;")
+        else:
+            self.lbl_asr_conn_status.setText(f"{t('connection_failed', lang)}: {msg}")
+            self.lbl_asr_conn_status.setStyleSheet("color: #FF453A; font-size: 11px;")
 
     def _test_ai_connection(self):
         lang = self.config["interface_language"]
@@ -895,17 +1105,26 @@ class SettingsWindow(QWidget):
         model = self.txt_ai_model.text().strip()
         key = self.txt_ai_key.text().strip()
 
-        self.lbl_conn_status.setText("Проверка подключения...")
-        self.lbl_conn_status.setStyleSheet("color: #86868B;")
+        self.btn_test_conn.setEnabled(False)
+        self.lbl_conn_status.setText(t("checking_connection", lang))
+        self.lbl_conn_status.setStyleSheet("color: #86868B; font-size: 11px;")
 
-        cleaner = AICleaner(base_url=url, model=model, api_key=key)
-        ok, msg = cleaner.test_connection()
+        def worker():
+            cleaner = AICleaner(base_url=url, model=model, api_key=key)
+            ok, msg = cleaner.test_connection()
+            self.ai_test_finished_signal.emit(ok, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_ai_test_finished(self, ok: bool, msg: str):
+        lang = self.config["interface_language"]
+        self.btn_test_conn.setEnabled(True)
         if ok:
-            self.lbl_conn_status.setText(t('connection_ok', lang))
-            self.lbl_conn_status.setStyleSheet("color: #34C759; font-weight: 500;")
+            self.lbl_conn_status.setText(t("connection_ok", lang))
+            self.lbl_conn_status.setStyleSheet("color: #34C759; font-weight: 500; font-size: 11px;")
         else:
             self.lbl_conn_status.setText(f"{t('connection_failed', lang)}: {msg}")
-            self.lbl_conn_status.setStyleSheet("color: #FF453A;")
+            self.lbl_conn_status.setStyleSheet("color: #FF453A; font-size: 11px;")
 
     def _on_restart_clicked(self):
         self.btn_restart.setEnabled(False)
@@ -1095,6 +1314,7 @@ class SettingsWindow(QWidget):
         self.config["hotkey_main"] = getattr(self, "val_hotkey_main", self.config["hotkey_main"])
         self.config["hotkey_alt"] = getattr(self, "val_hotkey_alt", self.config["hotkey_alt"])
         self.config["hotkey_history"] = getattr(self, "val_hotkey_history", self.config["hotkey_history"])
+        self.config["hotkey_lang_cycle"] = getattr(self, "val_hotkey_lang_cycle", self.config.get("hotkey_lang_cycle", "VK_RMENU+VK_RSHIFT"))
 
         # Recording Mode & Processing
         self.config["recording_mode"] = self.combo_rec_mode.currentData()
@@ -1129,8 +1349,22 @@ class SettingsWindow(QWidget):
             self.config["microphone_device_name"] = None
         self.config["export_folder"] = self.txt_export_folder.text()
 
+        self.config["asr_mode"] = self.combo_asr_mode.currentData()
+        self.config["asr_cloud_base_url"] = self.txt_asr_url.text().strip() or "https://api.groq.com/openai/v1"
+        self.config["asr_cloud_model"] = self.combo_asr_cloud_model.currentData()
+        asr_key_plain = self.txt_asr_key.text().strip()
+        self.config["asr_api_key_encrypted"] = encrypt_secret(asr_key_plain) if asr_key_plain else ""
         self.config["whisper_model"] = self.combo_model.currentData()
         self.config["dictation_language"] = self.combo_dict_lang.currentData()
+        self.config["auto_languages"] = [
+            code for code, chk in (
+                ("ru", self.chk_lang_ru),
+                ("en", self.chk_lang_en),
+                ("pl", self.chk_lang_pl),
+                ("uk", self.chk_lang_uk),
+            )
+            if chk.isChecked()
+        ]
 
         self.config["capsule_size"] = self.combo_size.currentData()
         self.config["capsule_theme"] = "dark"
@@ -1208,15 +1442,76 @@ class SettingsWindow(QWidget):
         if hasattr(self, "meter_mic"):
             self.meter_mic.reset()
 
+    def _sync_from_config(self):
+        """Reload widget values from saved AppConfig so cancelled edits do not persist on reopen."""
+        for target in ("main", "alt", "history", "lang_cycle"):
+            val = self.config.get(f"hotkey_{target}", "")
+            setattr(self, f"val_hotkey_{target}", val)
+            btn = getattr(self, f"btn_hotkey_{target}", None)
+            if btn:
+                btn.set_combo(val)
+
+        for combo, val in (
+            (self.combo_rec_mode, self.config.get("recording_mode", "toggle")),
+            (self.combo_silence, self.config.get("silence_timeout_seconds", 15)),
+            (self.combo_suffix, self.config["paste_suffix"]),
+            (self.combo_asr_mode, self.config.get("asr_mode", "auto")),
+            (self.combo_asr_cloud_model, self.config.get("asr_cloud_model", "whisper-large-v3")),
+            (self.combo_model, self.config["whisper_model"]),
+            (self.combo_dict_lang, self.config["dictation_language"]),
+            (self.combo_size, self.config["capsule_size"]),
+        ):
+            idx = combo.findData(val)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+        self._on_asr_mode_changed(self.combo_asr_mode.currentIndex())
+        self.txt_asr_url.setText(self.config.get("asr_cloud_base_url", "https://api.groq.com/openai/v1"))
+        self.txt_asr_key.setText(decrypt_secret(self.config.get("asr_api_key_encrypted", "")) or "")
+
+        self.chk_sound.setChecked(self.config.get("sound_effects_enabled", True))
+        self.chk_smart_punct.setChecked(self.config.get("smart_punctuation_enabled", True))
+        self.chk_enter.setChecked(self.config["enter_after_insert"])
+        self.chk_autostart.blockSignals(True)
+        self.chk_autostart.setChecked(is_autostart_enabled())
+        self.chk_autostart.blockSignals(False)
+
+        active_auto = set(self.config.get("auto_languages", ["ru", "en", "pl", "uk"]) or [])
+        self.chk_lang_ru.setChecked("ru" in active_auto)
+        self.chk_lang_en.setChecked("en" in active_auto)
+        self.chk_lang_pl.setChecked("pl" in active_auto)
+        self.chk_lang_uk.setChecked("uk" in active_auto)
+        self._on_dict_lang_changed(self.combo_dict_lang.currentIndex())
+
+        repls = self.config.get("custom_replacements", {})
+        self.txt_vocab.setPlainText("\n".join(f"{k} = {v}" for k, v in repls.items()))
+        self.txt_export_folder.setText(self.config["export_folder"])
+
+        self.chk_ai.setChecked(self.config["ai_cleanup_enabled"])
+        self.txt_ai_url.setText(self.config["ai_base_url"])
+        self.txt_ai_model.setText(self.config["ai_model"])
+        self.txt_ai_key.setText(decrypt_secret(self.config["ai_api_key_encrypted"]) or "")
+
+        self.combo_mic.blockSignals(True)
+        mic_idx = self.combo_mic.findData(self.config.get("microphone_device"))
+        if mic_idx >= 0:
+            self.combo_mic.setCurrentIndex(mic_idx)
+        elif self.config.get("microphone_device") is None:
+            self.combo_mic.setCurrentIndex(0)
+        self.combo_mic.blockSignals(False)
+        self.retranslate_ui()
+
     def showEvent(self, event):
         super().showEvent(event)
+        self._sync_from_config()
         self._start_mic_test_stream()
 
     def hideEvent(self, event):
+        self._cancel_hotkey_recording()
         self._stop_mic_test_stream()
         super().hideEvent(event)
 
     def closeEvent(self, event):
+        self._cancel_hotkey_recording()
         self._stop_mic_test_stream()
         super().closeEvent(event)
 

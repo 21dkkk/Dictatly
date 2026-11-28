@@ -183,14 +183,18 @@ KEYEVENTF_EXTENDEDKEY = 0x0001
 
 def send_paste_combination():
     """Simulates Ctrl+V reliably with hardware scan codes and proper dwell time."""
-    # Unconditionally release any modifier keys (Ctrl, Alt, Shift, Win)
+    # Release only modifier keys that are currently held down (avoids spurious Alt menu activation)
+    released_any = False
     for vk in (0xA3, 0xA2, 0x11, 0xA5, 0xA4, 0x12, 0xA1, 0xA0, 0x10, 0x5B, 0x5C):
-        scan = user32.MapVirtualKeyW(vk, 0)
-        flags = KEYEVENTF_KEYUP
-        if vk in (0xA3, 0xA5, 0x5C):
-            flags |= KEYEVENTF_EXTENDEDKEY
-        user32.keybd_event(vk, scan, flags, 0)
-    time.sleep(0.02)
+        if user32.GetAsyncKeyState(vk) & 0x8000:
+            scan = user32.MapVirtualKeyW(vk, 0)
+            flags = KEYEVENTF_KEYUP
+            if vk in (0xA3, 0xA5, 0x5C):
+                flags |= KEYEVENTF_EXTENDEDKEY
+            user32.keybd_event(vk, scan, flags, 0)
+            released_any = True
+    if released_any:
+        time.sleep(0.02)
 
     ctrl_scan = user32.MapVirtualKeyW(VK_CONTROL, 0)
     v_scan = user32.MapVirtualKeyW(VK_V, 0)

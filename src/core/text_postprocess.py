@@ -47,7 +47,7 @@ def format_smart_punctuation(text: str, enabled: bool = True) -> str:
     # Remove whitespace before punctuation marks
     cleaned = re.sub(r"\s+([,.!?:;])", r"\1", cleaned)
 
-    # Ensure space after punctuation when followed directly by letters or numbers,
+    # Ensure space after punctuation when followed directly by letters or numbers (all Unicode scripts),
     # while preserving decimal numbers (3.14, 1,5), clock times (12:30), and ASCII domains (google.com)
     def _punct_spacer(m):
         punct = m.group(1)
@@ -68,10 +68,15 @@ def format_smart_punctuation(text: str, enabled: bool = True) -> str:
 
         return f"{punct} {next_char}"
 
-    cleaned = re.sub(r"([,.!?:;])([A-Za-zА-Яа-яЁё0-9])", _punct_spacer, cleaned)
+    cleaned = re.sub(r"([,.!?:;])([^\W_])", _punct_spacer, cleaned, flags=re.UNICODE)
 
-    # Capitalize first letter following sentence-ending punctuation
-    cleaned = re.sub(r"([.!?]\s+)([a-zа-яё])", lambda m: m.group(1) + m.group(2).upper(), cleaned)
+    # Capitalize first letter following sentence-ending punctuation across all Unicode scripts (RU, EN, PL, UK, etc.)
+    cleaned = re.sub(
+        r"([.!?]\s+)([^\W\d_])",
+        lambda m: m.group(1) + (m.group(2).upper() if m.group(2).islower() else m.group(2)),
+        cleaned,
+        flags=re.UNICODE,
+    )
 
     # Collapse multiple consecutive whitespace characters into a single space
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)

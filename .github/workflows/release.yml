@@ -21,42 +21,40 @@ jobs:
       - name: Prepare Release Notes
         run: |
           cat << 'EOF' > release_notes.md
-          # Dictatly 1.1.3
+          # Dictatly 1.1.4
 
-          Dictatly 1.1.3 is a critical stability and performance release addressing the infinite transcribing HUD freeze, dynamic cuBLAS runtime loading for NVIDIA RTX GPUs, model context isolation, safe CPU fallback, and offline snapshot startup.
+          Dictatly 1.1.4 introduces a hybrid Cloud/Local ASR pipeline with zero-disk-weight Groq Whisper support, multi-language dictation (RU, EN, PL, UK), reduced install footprint, zero-idle UI timer fixes, and core Win32 reliability fixes.
 
-          ### Core Enhancements & Fixes
+          ### Highlights & Changes
 
-          - **Eliminated Infinite Transcribing HUD Freeze:**
-            - Resolved an unrecoverable CTranslate2 deadlock caused by repeated dictation attempts after a dynamic CUDA loading failure.
-            - Integrated a 20-second fail-safe watchdog timer in `_finish_dictation`, guaranteeing the floating HUD widget always returns to `HUDState.IDLE` even during unexpected driver stalls or background delays.
+          - **Hybrid Cloud / Local ASR Engine (`cloud_transcriber.py`):**
+            - Added an optional Groq / OpenAI-compatible `/audio/transcriptions` client (`whisper-large-v3` and `whisper-large-v3-turbo`) using `httpx` and stdlib `wave` with `0 MB` local model storage and free-tier support.
+            - Supports `Hybrid (Cloud -> Local fallback)`, `Cloud Only`, and `Local Offline` modes in Settings, with automatic DPAPI key reuse from AI Text Cleanup when both target Groq.
+            - Skips pre-loading local Whisper weights into RAM/VRAM on startup when Cloud ASR is active.
+            - Trims leading/trailing silence before upload and handles batch file transcription (`<= 24 MB`) directly via the active backend.
 
-          - **Dynamic NVIDIA cuBLAS Discovery & Multi-Venv Path Resolution:**
-            - Added `nvidia-cublas-cu12` dependency and broadened `setup_cuda_paths()` and `setup_cuda_dll_path()` to scan all virtual environments (`sys.prefix`, `sys.base_prefix`, workspace `venv`, and `%LOCALAPPDATA%\Dictatly\venv`).
-            - Added preflight verification for both `cublas64_12.dll` and `cublasLt64_12.dll` via `ctypes.CDLL()` before committing to CUDA mode.
+          - **Multi-Language Dictation (`RU`, `EN`, `PL`, `UK`):**
+            - Added Silero VAD pause segmentation (`550 ms` silence split, `max_speech_duration_s=28.0`) in local `auto` mode to switch languages across phrases inside a single recording, plus `multilingual=True` for batch file transcription.
+            - Added configurable `auto_languages` constraints and top-2 `avg_logprob` scoring on low-confidence short clips (`prob < 0.78`) to reduce cross-Slavic misdetection between Russian, Polish, and Ukrainian.
+            - Added a quick language cycle hotkey (`Right Shift + Right Alt` by default) and a system tray **Dictation Language** submenu.
+            - Updated `format_smart_punctuation` regexes for full Unicode support across Polish (`ą, ć, ę, ł, ń, ó, ś, ź, ż`) and Ukrainian (`є, і, ї, ґ`) characters.
 
-          - **Corrupted Model Context Isolation & Clean CPU Fallback:**
-            - Discards broken CTranslate2 model instances (`self._model = None`) immediately when a CUDA exception occurs, preventing deadlocks on subsequent dictations.
-            - Transparently falls back to CPU `int8` quantization with automatic model recreation.
+          - **Smaller Install Footprint:**
+            - Removed unconditional `nvidia-cublas-cu12` (~915 MB) from `requirements.txt`; `install.ps1` now installs it only when an NVIDIA GPU is detected.
+            - Changed default local Whisper model in `config.py` and `install.ps1` from `large-v3-turbo` (~1.62 GB) to `small` (~245 MB), keeping `large-v3-turbo` selectable in Settings or via `-Model large-v3-turbo`.
 
-          - **Direct Offline Model Snapshot Loading:**
-            - Implemented `resolve_local_model_path()` to locate direct local snapshot directories containing `model.bin`.
-            - Completely bypasses Hugging Face network queries during startup and dictation, achieving **1.5s cold start** and offline resilience.
-
-          - **Named Pipe IPC & Launcher Detachment:**
-            - Added explicit `"shutdown"` command to named pipe listener on exit, ensuring immediate socket unblocking during restart.
-            - Fixed Win32 mutex release null-check and verified clean launcher handoff with `UseShellExecute = true`.
-            - Added timer cleanup in `QuickHistoryWindow.closeEvent` and `hideEvent` to ensure 0.0% idle CPU usage.
-
-          - **Dual-Environment Synchronization:**
-            - Fully synchronized workspace binaries, source modules, and dependencies with `%LOCALAPPDATA%\Dictatly`.
-            - Updated Desktop, Start Menu, and Startup shortcuts to ensure all launch points run the latest 1.1.3 build.
+          - **Performance, Reliability & Bug Fixes:**
+            - Fixed a hidden 42 FPS background CPU leak by stopping `CapsulePreviewCanvas.timer` on `hideEvent`, and reduced History animation timers from `4 ms` to `16 ms`.
+            - Fixed `hotkey.py` so releasing a single modifier after unregistered chords (e.g. `Right Ctrl + V` or Polish `AltGr + L`) no longer misfires toggle dictation, and replaced `time.sleep(3.0)` in the hook watchdog with `threading.Event.wait()`.
+            - Fixed `SettingsWindow` cancelling/cleaning up hotkey capture on `Esc` or window hide, reloading uncommitted edits on reopen (`_sync_from_config`), and running API connection tests asynchronously off the UI thread.
+            - Fixed `send_paste_combination()` in `injector.py` to release only physically held modifiers, enforced `MAX_RECORDING_SECONDS` in `audio.py`, and isolated dictation watchdogs per `session_id`.
+            - Fixed SQLite speaking pace WPM metrics in `database.py` to exclude zero-duration/file imports, migrated a `language` column, removed a duplicate `_on_tab_changed` override in `history_window.py`, and added per-card language badges, copy/clear actions, and an export folder button.
 
           ---
 
           ### Quick Install (PowerShell)
 
-          Run in PowerShell (<kbd>Win</kbd> + <kbd>R</kbd> → `powershell`):
+          Run in PowerShell (<kbd>Win</kbd> + <kbd>R</kbd> -> `powershell`):
 
           ```powershell
           irm https://raw.githubusercontent.com/21dkkk/Dictatly/main/install.ps1 | iex
@@ -83,10 +81,8 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           echo "Updating release for tag: $TAG"
 
-          # Delete pre-existing release to ensure outdated 1.8GB descriptions and stale assets are replaced completely
           gh release delete "$TAG" --yes || true
 
-          # Create fresh release with clean, accurate description
           gh release create "$TAG" install.ps1 \
             --title "Dictatly $TAG" \
             --notes-file release_notes.md

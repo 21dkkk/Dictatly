@@ -53,6 +53,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "hotkey_main": "VK_RCONTROL",          # Right Control
     "hotkey_alt": "VK_RSHIFT+VK_RCONTROL",  # Alternative Finish (inverts Enter behavior)
     "hotkey_history": "VK_RMENU+VK_RCONTROL", # Quick History (Right Alt + Right Ctrl)
+    "hotkey_lang_cycle": "VK_RMENU+VK_RSHIFT", # Cycle Dictation Language (Right Shift + Right Alt)
     
     # Behavior & Processing
     "enter_after_insert": False,
@@ -62,11 +63,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "smart_punctuation_enabled": True,      # Auto-capitalize first letter & clean double spaces
     "custom_replacements": {},              # Custom user replacements { "term": "Replacement" }
     
-    # Audio & Model
+    # Audio & Model / Hybrid ASR
+    "asr_mode": "auto",                    # "auto" (Cloud Free if key set, else Local), "cloud", "local"
+    "asr_cloud_base_url": "https://api.groq.com/openai/v1",
+    "asr_cloud_model": "whisper-large-v3", # "whisper-large-v3" or "whisper-large-v3-turbo"
+    "asr_api_key_encrypted": "",           # DPAPI encrypted base64 (falls back to AI Groq key if blank)
     "microphone_device": None,             # None = default input device
     "microphone_device_name": None,        # Persistent name fallback
-    "dictation_language": "auto",          # "auto", "ru", "en"
-    "whisper_model": "large-v3-turbo",     # "large-v3-turbo", "small", "base"
+    "dictation_language": "auto",          # "auto", "ru", "en", "pl", "uk"
+    "auto_languages": ["ru", "en", "pl", "uk"],  # Active language pool for auto-detection
+    "whisper_model": "small",              # Lightweight local default ("small", "base", "large-v3-turbo")
     "compute_device": "auto",              # "auto", "cuda", "cpu"
     "export_folder": str(get_default_export_dir()),
     

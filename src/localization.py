@@ -160,9 +160,21 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "ru": "Открыть или закрыть панель быстрой истории транскрипций.",
         "en": "Open or close the quick transcript history panel."
     },
+    "hotkey_lang_cycle": {
+        "ru": "Переключение языка диктовки",
+        "en": "Cycle Dictation Language"
+    },
+    "hotkey_lang_cycle_hint": {
+        "ru": "Переключает язык по кругу (Auto → RU → EN → PL → UK) без открытия настроек.",
+        "en": "Cycles dictation language (Auto → RU → EN → PL → UK) on the fly."
+    },
     "press_key_to_record": {
         "ru": "Нажмите клавишу или комбинацию...",
         "en": "Press a key or combination..."
+    },
+    "press_key_short": {
+        "ru": "Нажмите клавишу...",
+        "en": "Press a key..."
     },
     "recording_hotkey": {
         "ru": "Запись сочетания...",
@@ -267,12 +279,36 @@ STRINGS: Dict[str, Dict[str, str]] = {
 
     # Model & Engine
     "model_section": {
-        "ru": "Локальное распознавание речи",
-        "en": "Local Speech Recognition"
+        "ru": "Распознавание речи (Облако / Локально)",
+        "en": "Speech Recognition (Cloud / Local)"
+    },
+    "asr_mode": {
+        "ru": "Режим движка",
+        "en": "ASR Engine Mode"
+    },
+    "asr_mode_auto": {
+        "ru": "Гибрид: Облако (0 МБ) → Локально",
+        "en": "Hybrid: Cloud (0 MB) → Local Fallback"
+    },
+    "asr_mode_cloud": {
+        "ru": "Только облако (Groq бесплатно, 0 МБ)",
+        "en": "Cloud Only (Groq Free, 0 MB)"
+    },
+    "asr_mode_local": {
+        "ru": "Только локально (офлайн)",
+        "en": "Local Offline Only"
+    },
+    "asr_cloud_model": {
+        "ru": "Облачная модель",
+        "en": "Cloud Model"
+    },
+    "asr_cloud_hint": {
+        "ru": "Бесплатный ключ console.groq.com (без карты, 2000 запросов/день, 0 МБ на диске). Если пусто — подхватит ключ из AI-чистки.",
+        "en": "Free key from console.groq.com (no card, 2000 req/day, 0 MB disk). Leave blank to reuse AI Cleanup Groq key."
     },
     "model_name": {
-        "ru": "Модель Whisper",
-        "en": "Whisper Model"
+        "ru": "Локальная модель Whisper",
+        "en": "Local Whisper Model"
     },
     "compute_device": {
         "ru": "Устройство вычислений",
@@ -283,16 +319,40 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "en": "Dictation Language"
     },
     "lang_auto": {
-        "ru": "Автоматически",
+        "ru": "Автоопределение",
         "en": "Automatic"
     },
     "lang_ru": {
-        "ru": "Русский",
-        "en": "Russian"
+        "ru": "Русский (RU)",
+        "en": "Russian (RU)"
     },
     "lang_en": {
-        "ru": "Английский",
-        "en": "English"
+        "ru": "Английский (EN)",
+        "en": "English (EN)"
+    },
+    "lang_pl": {
+        "ru": "Польский (PL)",
+        "en": "Polish (PL)"
+    },
+    "lang_uk": {
+        "ru": "Украинский (UK)",
+        "en": "Ukrainian (UK)"
+    },
+    "auto_languages_label": {
+        "ru": "Языки автоопределения:",
+        "en": "Auto-detect languages:"
+    },
+    "auto_languages_hint": {
+        "ru": "Ограничение активных языков ускоряет и повышает точность распознавания коротких фраз.",
+        "en": "Constraining active languages improves accuracy on short multi-language phrases."
+    },
+    "choose_folder_title": {
+        "ru": "Выбор папки",
+        "en": "Choose Folder"
+    },
+    "checking_connection": {
+        "ru": "Проверка подключения...",
+        "en": "Testing connection..."
     },
 
     # HUD Customization
@@ -465,6 +525,30 @@ STRINGS: Dict[str, Dict[str, str]] = {
     "btn_delete_entry": {
         "ru": "Удалить",
         "en": "Delete"
+    },
+    "btn_copy_entry": {
+        "ru": "Копировать",
+        "en": "Copy"
+    },
+    "btn_clear_history": {
+        "ru": "Очистить",
+        "en": "Clear"
+    },
+    "confirm_clear_title": {
+        "ru": "Очистить историю",
+        "en": "Clear History"
+    },
+    "confirm_clear_msg": {
+        "ru": "Удалить все сохранённые транскрипции? Это действие нельзя отменить.",
+        "en": "Delete all saved transcripts? This action cannot be undone."
+    },
+    "btn_open_export_folder": {
+        "ru": "Открыть папку вывода",
+        "en": "Open Export Folder"
+    },
+    "total_entries_badge": {
+        "ru": "Всего: {count}",
+        "en": "Total: {count}"
     },
     "entry_deleted": {
         "ru": "Запись удалена",
@@ -647,6 +731,10 @@ STRINGS: Dict[str, Dict[str, str]] = {
     "tray_open_history": {
         "ru": "История транскрипций...",
         "en": "Transcript History..."
+    },
+    "tray_dictation_lang": {
+        "ru": "Язык диктовки",
+        "en": "Dictation Language"
     },
     "tray_pause_hotkeys": {
         "ru": "Приостановить хоткеи (игры / звонки)",

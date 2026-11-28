@@ -54,8 +54,13 @@ class TestUIComponents(unittest.TestCase):
         hud.set_state(HUDState.SUCCESS)
         hud.set_state(HUDState.IDLE)
 
-        # Test preview canvas
+        # Test preview canvas starts idle (no background CPU leak) and runs only while shown
         preview = CapsulePreviewCanvas(size_mode="medium")
+        self.assertFalse(preview.timer.isActive())
+        preview.show()
+        self.assertTrue(preview.timer.isActive())
+        preview.hide()
+        self.assertFalse(preview.timer.isActive())
         preview.set_size_mode("large")
         self.assertEqual(preview.size_mode, "large")
 
@@ -113,6 +118,29 @@ class TestUIComponents(unittest.TestCase):
         win.notify_service_restarted(True)
         from src.localization import t
         self.assertIn(t("service_restarted", win.config["interface_language"]), win.btn_restart.text())
+
+        # Test multilingual dictation & Hybrid Cloud/Local ASR controls
+        self.assertIsNotNone(win.combo_dict_lang.findData("pl"))
+        self.assertIsNotNone(win.combo_dict_lang.findData("uk"))
+        self.assertTrue(hasattr(win, "chk_lang_pl"))
+        self.assertTrue(hasattr(win, "chk_lang_uk"))
+        self.assertTrue(hasattr(win, "combo_asr_mode"))
+        self.assertTrue(hasattr(win, "combo_asr_cloud_model"))
+        self.assertTrue(hasattr(win, "txt_asr_key"))
+        self.assertTrue(hasattr(win, "btn_test_asr_conn"))
+        self.assertTrue(hasattr(win, "btn_hotkey_lang_cycle"))
+
+        win.combo_asr_mode.setCurrentIndex(win.combo_asr_mode.findData("cloud"))
+        self.assertFalse(win.asr_local_container.isVisibleTo(win))
+        win.combo_asr_mode.setCurrentIndex(win.combo_asr_mode.findData("local"))
+        self.assertFalse(win.asr_cloud_container.isVisibleTo(win))
+
+        # Test hiding Settings cancels any active hotkey recording
+        win._start_recording_hotkey("main", win.btn_hotkey_main)
+        self.assertTrue(mgr.is_recording_new_hotkey)
+        win.hideEvent(QHideEvent())
+        self.assertFalse(mgr.is_recording_new_hotkey)
+        self.assertFalse(win.preview_canvas.timer.isActive())
 
     def test_history_window(self):
         cfg = AppConfig()
@@ -173,10 +201,18 @@ class TestUIComponents(unittest.TestCase):
             self.assertEqual(win.chart.mode, "volume")
             self.assertGreater(len(win.chart.volume_data), 0)
 
-            # Test switching to Speed Spline Chart
+            # Test switching to Speed Spline Chart (auto-switches away from Hourly)
+            win.btn_chart_hourly.click()
+            self.assertEqual(win._active_chart_range, "hourly")
             win.btn_chart_speed.click()
             self.assertEqual(win._active_chart_type, "speed")
             self.assertEqual(win.chart.mode, "speed")
+            self.assertEqual(win._active_chart_range, "7d")
+            self.assertFalse(win.btn_chart_hourly.isVisible())
+
+            # Test Clear & Open Export Folder controls exist
+            self.assertTrue(hasattr(win, "btn_clear"))
+            self.assertTrue(hasattr(win, "btn_open_export"))
 
             # Test switching to Sources Activity Rings Donut Chart
             win.btn_chart_sources.click()
@@ -242,6 +278,7 @@ class TestUIComponents(unittest.TestCase):
         cfg = AppConfig()
         tray = SystemTrayManager(cfg)
         self.assertTrue(hasattr(tray, "act_pause"))
+        self.assertTrue(hasattr(tray, "lang_menu"))
         self.assertFalse(tray.act_pause.isChecked())
 
         # Test toggling pause
@@ -249,6 +286,13 @@ class TestUIComponents(unittest.TestCase):
         tray.toggle_pause_requested.connect(lambda p: emitted_pause.append(p))
         tray.act_pause.setChecked(True)
         self.assertEqual(emitted_pause, [True])
+
+        # Test tray language submenu emits dictation_language_changed
+        emitted_lang = []
+        tray.dictation_language_changed.connect(lambda l: emitted_lang.append(l))
+        pl_action = next(a for a in tray.lang_group.actions() if a.data() == "pl")
+        pl_action.trigger()
+        self.assertEqual(emitted_lang, ["pl"])
 
     def test_app_restart_contract(self):
         from src.app import DictatlyApp

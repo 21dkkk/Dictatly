@@ -8,15 +8,16 @@ import datetime
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 
-from PySide6.QtCore import Qt, Signal, QTimer, QRectF, QPointF, QSize
+from PySide6.QtCore import Qt, Signal, QTimer, QRectF, QPointF, QSize, QUrl
 from PySide6.QtGui import (
     QDragEnterEvent, QDropEvent, QFont, QColor, QPainter, QBrush, QPen,
-    QLinearGradient, QRadialGradient, QPainterPath, QIcon, QMouseEvent
+    QLinearGradient, QRadialGradient, QPainterPath, QIcon, QMouseEvent,
+    QDesktopServices
 )
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QLineEdit,
     QPushButton, QFrame, QScrollArea, QProgressBar, QApplication, QStackedWidget,
-    QFileDialog
+    QFileDialog, QMessageBox
 )
 
 from ..localization import t
@@ -76,7 +77,7 @@ class SlidingSegmentedControl(QWidget):
         self._last_time = time.perf_counter()
 
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(4)
+        self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._step_physics)
 
     def set_current_index(self, index: int):
@@ -289,7 +290,7 @@ class MultiChartAnalyticsWidget(QWidget):
         self._anim_progress = 0.0
         self._last_frame_time = time.perf_counter()
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(4)
+        self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._step_animation)
 
         # Hover state
@@ -759,7 +760,7 @@ class TranscriptCard(QFrame):
     clicked = Signal(str)
     delete_requested = Signal(int)
 
-    def __init__(self, entry_id: int, text: str, created_at: str, duration: float, word_count: int, source: str = "mic", lang: str = "ru", parent=None):
+    def __init__(self, entry_id: int, text: str, created_at: str, duration: float, word_count: int, source: str = "mic", lang: str = "ru", language: str = "", parent=None):
         super().__init__(parent)
         self.entry_id = entry_id
         self.text = text
@@ -784,6 +785,21 @@ class TranscriptCard(QFrame):
         header.addWidget(self.lbl_time)
 
         header.addStretch()
+
+        if language:
+            badge_lang = QLabel(language.upper())
+            badge_lang.setStyleSheet("""
+                QLabel {
+                    background-color: rgba(48, 209, 88, 0.14);
+                    border: 1px solid rgba(48, 209, 88, 0.28);
+                    border-radius: 4px;
+                    padding: 2px 6px;
+                    font-size: 10px;
+                    color: #30D158;
+                    font-weight: 700;
+                }
+            """)
+            header.addWidget(badge_lang)
 
         # Source vector badge
         src_is_mic = (source == "mic")
@@ -840,6 +856,25 @@ class TranscriptCard(QFrame):
                 }
             """)
             header.addWidget(badge_words)
+
+        # Copy Entry Button
+        self.btn_copy = QPushButton()
+        self.btn_copy.setFixedSize(22, 22)
+        self.btn_copy.setCursor(Qt.PointingHandCursor)
+        self.btn_copy.setToolTip(t("btn_copy_entry", lang))
+        self.btn_copy.setIcon(get_svg_icon("copy", 12, "#8E8E93"))
+        self.btn_copy.clicked.connect(self._trigger_copy)
+        self.btn_copy.setStyleSheet("""
+            QPushButton {
+                background-color: transparent;
+                border: none;
+                border-radius: 11px;
+            }
+            QPushButton:hover {
+                background-color: rgba(10, 132, 255, 0.22);
+            }
+        """)
+        header.addWidget(self.btn_copy)
 
         # Delete Entry Button with Apple hover micro-interaction
         self.btn_del = QPushButton()
@@ -917,7 +952,7 @@ class TranscriptCard(QFrame):
         self.setGraphicsEffect(self._opacity_effect)
 
         self._collapse_timer = QTimer(self)
-        self._collapse_timer.setInterval(4)
+        self._collapse_timer.setInterval(16)
         self._collapse_timer.timeout.connect(self._step_collapse)
         self._collapse_timer.start()
 
@@ -939,13 +974,18 @@ class TranscriptCard(QFrame):
         new_h = int(self._collapse_start_h * (1.0 - ease))
         self.setFixedHeight(max(0, new_h))
 
+    def _trigger_copy(self):
+        if self.is_deleting:
+            return
+        self.copy_banner.setVisible(True)
+        QTimer.singleShot(1800, lambda: self.copy_banner.setVisible(False))
+        self.clicked.emit(self.text)
+
     def mousePressEvent(self, event):
         if self.is_deleting:
             return
         if event.button() == Qt.LeftButton:
-            self.copy_banner.setVisible(True)
-            QTimer.singleShot(1800, lambda: self.copy_banner.setVisible(False))
-            self.clicked.emit(self.text)
+            self._trigger_copy()
 
 
 class DropZoneWidget(QFrame):
@@ -1084,6 +1124,7 @@ class QuickHistoryWindow(QWidget):
         self.db = db
         self.config = config
         self.current_page = 1
+        self._batch_busy = False
         self.setAcceptDrops(True)
         self.setAttribute(Qt.WA_StyledBackground, True)
 
@@ -1222,6 +1263,24 @@ class QuickHistoryWindow(QWidget):
         self.lbl_stats.setStyleSheet("color: #A1A1A6; font-size: 12px; font-weight: 500; border: none; background: transparent;")
         bf_layout.addWidget(self.lbl_stats)
         bf_layout.addStretch()
+
+        self.btn_clear = QPushButton()
+        self.btn_clear.setFixedSize(24, 24)
+        self.btn_clear.setCursor(Qt.PointingHandCursor)
+        self.btn_clear.setToolTip(t("btn_clear_history", self.config["interface_language"]))
+        self.btn_clear.setIcon(get_svg_icon("trash", 12, "#8E8E93"))
+        self.btn_clear.clicked.connect(self._confirm_clear_history)
+        self.btn_clear.setStyleSheet("""
+            QPushButton {
+                background-color: transparent;
+                border: none;
+                border-radius: 6px;
+            }
+            QPushButton:hover {
+                background-color: rgba(255, 69, 58, 0.22);
+            }
+        """)
+        bf_layout.addWidget(self.btn_clear)
         layout.addWidget(self.banner_frame)
 
         # Search Bar with Vector Search Icon
@@ -1331,22 +1390,23 @@ class QuickHistoryWindow(QWidget):
         hb_layout.setContentsMargins(16, 14, 16, 14)
         hb_layout.setSpacing(4)
 
-        title_lbl = QLabel(t("import_title", lang))
-        title_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #FFFFFF; border: none; background: transparent;")
-        hb_layout.addWidget(title_lbl)
+        self.lbl_import_title = QLabel(t("import_title", lang))
+        self.lbl_import_title.setStyleSheet("font-size: 15px; font-weight: 700; color: #FFFFFF; border: none; background: transparent;")
+        hb_layout.addWidget(self.lbl_import_title)
 
-        sub_lbl = QLabel(t("import_subtitle", lang))
-        sub_lbl.setStyleSheet("font-size: 12px; color: #8E8E93; border: none; background: transparent;")
-        sub_lbl.setWordWrap(True)
-        hb_layout.addWidget(sub_lbl)
+        self.lbl_import_sub = QLabel(t("import_subtitle", lang))
+        self.lbl_import_sub.setStyleSheet("font-size: 12px; color: #8E8E93; border: none; background: transparent;")
+        self.lbl_import_sub.setWordWrap(True)
+        hb_layout.addWidget(self.lbl_import_sub)
         layout.addWidget(header_box)
 
         # Big Apple Liquid Glass Drop Zone
         self.drop_zone = DropZoneWidget(theme="dark", lang=lang)
         layout.addWidget(self.drop_zone, 1)
 
-        # Action button: Choose files
+        # Action buttons: Choose files + Open export folder
         btn_layout = QHBoxLayout()
+        btn_layout.setSpacing(10)
         btn_layout.addStretch()
 
         self.btn_browse = QPushButton(f"  {t('btn_browse_files', lang)}")
@@ -1369,9 +1429,33 @@ class QuickHistoryWindow(QWidget):
             QPushButton:pressed {
                 background-color: #0062C4;
             }
+            QPushButton:disabled {
+                background-color: rgba(10, 132, 255, 0.35);
+                color: rgba(255, 255, 255, 0.55);
+            }
         """)
         self.btn_browse.clicked.connect(self._browse_audio_files)
         btn_layout.addWidget(self.btn_browse)
+
+        self.btn_open_export = QPushButton(t("btn_open_export_folder", lang))
+        self.btn_open_export.setFixedHeight(38)
+        self.btn_open_export.setCursor(Qt.PointingHandCursor)
+        self.btn_open_export.setStyleSheet("""
+            QPushButton {
+                background-color: rgba(255, 255, 255, 0.08);
+                color: #E5E5EA;
+                font-size: 12px;
+                font-weight: 600;
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-radius: 10px;
+                padding: 0 16px;
+            }
+            QPushButton:hover {
+                background-color: rgba(255, 255, 255, 0.14);
+            }
+        """)
+        self.btn_open_export.clicked.connect(self._open_export_folder)
+        btn_layout.addWidget(self.btn_open_export)
         btn_layout.addStretch()
         layout.addLayout(btn_layout)
 
@@ -1523,6 +1607,9 @@ class QuickHistoryWindow(QWidget):
     def _set_chart_type(self, chart_type: str):
         self._active_chart_type = chart_type
         self.timeframe_container.setVisible(chart_type in ("volume", "speed"))
+        self.btn_chart_hourly.setVisible(chart_type == "volume")
+        if chart_type == "speed" and self._active_chart_range == "hourly":
+            self._active_chart_range = "7d"
         self._update_all_chart_pills()
         self._reload_chart_data()
 
@@ -1614,11 +1701,6 @@ class QuickHistoryWindow(QWidget):
             lang=lang
         )
 
-    def _on_tab_changed(self, index: int):
-        self.stack.setCurrentIndex(index)
-        if index == 1:
-            self._refresh_analytics()
-
     def _refresh_analytics(self):
         lang = self.config["interface_language"]
         summary = self.db.get_analytics_summary()
@@ -1700,6 +1782,7 @@ class QuickHistoryWindow(QWidget):
         items = self.db.get_entries(page=self.current_page, page_size=PAGE_SIZE, search_query=query)
         total_count = self.db.get_total_count(search_query=query)
         total_pages = max(1, (total_count + PAGE_SIZE - 1) // PAGE_SIZE)
+        self.btn_clear.setVisible(total_count > 0 or self.db.get_total_count() > 0)
 
         if not items:
             empty_lbl = QLabel(t("history_empty", lang))
@@ -1715,7 +1798,8 @@ class QuickHistoryWindow(QWidget):
                     duration=row["duration"],
                     word_count=row.get("word_count", len(row["text"].split())),
                     source=row.get("source", "mic"),
-                    lang=lang
+                    lang=lang,
+                    language=row.get("language", ""),
                 )
                 card.clicked.connect(self._copy_to_clipboard)
                 card.delete_requested.connect(self._delete_entry)
@@ -1725,10 +1809,65 @@ class QuickHistoryWindow(QWidget):
         self.btn_prev.setEnabled(self.current_page > 1)
         self.btn_next.setEnabled(self.current_page < total_pages)
 
+    def _confirm_clear_history(self):
+        lang = self.config["interface_language"]
+        reply = QMessageBox.question(
+            self,
+            t("confirm_clear_title", lang),
+            t("confirm_clear_msg", lang),
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply == QMessageBox.Yes:
+            self.db.clear_all()
+            self.current_page = 1
+            self.refresh_list()
+            if self.stack.currentIndex() == 1:
+                self._refresh_analytics()
+
+    def _open_export_folder(self):
+        export_dir = Path(self.config["export_folder"])
+        export_dir.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(export_dir)))
+
+    def set_batch_busy(self, busy: bool):
+        self._batch_busy = busy
+        self.btn_browse.setEnabled(not busy)
+
+    def retranslate_ui(self):
+        lang = self.config["interface_language"]
+        self.setWindowTitle(t("history_title", lang))
+        self.title_lbl.setText(t("history_title", lang))
+        self.segmented_ctrl.set_items([
+            (t("tab_transcripts", lang), "clock"),
+            (t("tab_analytics", lang), "bar_chart"),
+            (t("tab_import", lang), "upload"),
+        ])
+        self.search_input.setPlaceholderText(t("search_placeholder", lang))
+        self.btn_clear.setToolTip(t("btn_clear_history", lang))
+        self.lbl_import_title.setText(t("import_title", lang))
+        self.lbl_import_sub.setText(t("import_subtitle", lang))
+        self.btn_browse.setText(f"  {t('btn_browse_files', lang)}")
+        self.btn_open_export.setText(t("btn_open_export_folder", lang))
+        if not self._batch_busy:
+            self.drop_zone.set_text(t("batch_import_hint", lang), t("batch_drop_sub", lang))
+        self.btn_chart_volume.setText(t("chart_tab_volume", lang))
+        self.btn_chart_speed.setText(t("chart_tab_speed", lang))
+        self.btn_chart_sources.setText(t("chart_tab_sources", lang))
+        self.btn_chart_7d.setText(t("chart_range_7d", lang))
+        self.btn_chart_14d.setText(t("chart_range_14d", lang))
+        self.btn_chart_hourly.setText(t("chart_range_hourly", lang))
+        self.refresh_list()
+        if self.stack.currentIndex() == 1:
+            self._refresh_analytics()
+
     def _copy_to_clipboard(self, text: str):
         QApplication.clipboard().setText(text)
 
     def dragEnterEvent(self, event: QDragEnterEvent):
+        if self._batch_busy:
+            event.ignore()
+            return
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
                 ext = Path(url.toLocalFile()).suffix.lower()
@@ -1743,6 +1882,9 @@ class QuickHistoryWindow(QWidget):
 
     def dropEvent(self, event: QDropEvent):
         self.drop_zone.set_drag_over(False)
+        if self._batch_busy:
+            event.ignore()
+            return
         files = []
         for url in event.mimeData().urls():
             fpath = url.toLocalFile()
@@ -1752,6 +1894,13 @@ class QuickHistoryWindow(QWidget):
         if files:
             self.batch_transcribe_requested.emit(files)
             event.acceptProposedAction()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.stack.currentIndex() == 1:
+            self._refresh_analytics()
+        else:
+            self.refresh_list()
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape:

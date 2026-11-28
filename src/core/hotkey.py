@@ -174,6 +174,7 @@ class GlobalHotkeyManager:
 
         # Watchdog to ensure hook persistence across sleep/wake and timeout drops
         self._running = False
+        self._stop_event = threading.Event()
         self._watchdog_thread: Optional[threading.Thread] = None
 
     def register_hotkey(self, combo: str, callback: Callable[[], None]):
@@ -306,9 +307,11 @@ class GlobalHotkeyManager:
                         return user32.CallNextHookEx(self._hook, nCode, wParam, lParam)
 
                     # 1. Check if an explicit on_press callback is registered for this combo (Push-to-Talk)
-                    press_cb = self._hotkey_press_callbacks.get(clean_combo)
+                    with self._lock:
+                        press_cb = self._hotkey_press_callbacks.get(clean_combo)
+                        if press_cb:
+                            self._active_ptt_combo = clean_combo
                     if press_cb:
-                        self._active_ptt_combo = clean_combo
                         threading.Thread(target=press_cb, daemon=True).start()
                         return user32.CallNextHookEx(self._hook, nCode, wParam, lParam)
 
@@ -316,6 +319,10 @@ class GlobalHotkeyManager:
                     parts = clean_combo.split("+")
                     with self._lock:
                         if len(parts) > 1:
+                            # Mark chord active for any multi-key combo (e.g. Right Ctrl+V or AltGr+L for Polish 'ł')
+                            # so releasing the modifier alone does not misfire toggle dictation.
+                            if self._active_single_key and key_name != self._active_single_key:
+                                self._chord_triggered = True
                             cb = self._hotkey_callbacks.get(clean_combo)
                             if cb:
                                 self._chord_triggered = True
@@ -327,6 +334,8 @@ class GlobalHotkeyManager:
                                 self._chord_triggered = False
                             else:
                                 # Regular key (e.g. F8, Space): trigger immediately on KeyDown
+                                if self._active_single_key and key_name != self._active_single_key:
+                                    self._chord_triggered = True
                                 cb = self._hotkey_callbacks.get(clean_combo)
                                 if cb:
                                     threading.Thread(target=cb, daemon=True).start()
@@ -375,8 +384,7 @@ class GlobalHotkeyManager:
     def _watchdog_loop(self):
         """Watchdog checking if hook message pump is active and responsive."""
         while self._running:
-            time.sleep(3.0)
-            if not self._running:
+            if self._stop_event.wait(3.0) or not self._running:
                 break
             # If pump thread crashed, respawn
             if self._thread is None or not self._thread.is_alive():
@@ -408,6 +416,7 @@ class GlobalHotkeyManager:
             return
 
         self._running = True
+        self._stop_event.clear()
         self._start_pump_thread()
 
         if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
@@ -417,6 +426,7 @@ class GlobalHotkeyManager:
     def stop(self):
         """Stop the hook and exit message loop cleanly."""
         self._running = False
+        self._stop_event.set()
         hook = self._hook
         self._hook = None
         if hook:

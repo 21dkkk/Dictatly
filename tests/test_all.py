@@ -21,7 +21,13 @@ from src.core.audio import AudioRecorder, resample_audio
 from src.core.autostart import get_launch_command, get_pythonw_executable, is_autostart_enabled
 from src.core.sound import play_audio_cue
 from src.core.text_postprocess import apply_vocabulary, format_smart_punctuation
-from src.engine.transcriber import SpeechTranscriber
+from src.engine.transcriber import SpeechTranscriber, _clean_asr_output
+from src.engine.cloud_transcriber import (
+    CloudTranscriber,
+    audio_to_wav_bytes,
+    trim_silence_edges,
+    normalize_language_code,
+)
 import numpy as np
 
 class TestDictatly(unittest.TestCase):
@@ -31,12 +37,19 @@ class TestDictatly(unittest.TestCase):
         self.assertIn(cfg.get("interface_language"), ("ru", "en"))
         self.assertIn(cfg.get("recording_mode"), ("toggle", "push_to_talk"))
         self.assertIn("custom_replacements", cfg)
+        self.assertEqual(DEFAULT_CONFIG["auto_languages"], ["ru", "en", "pl", "uk"])
+        self.assertIn(DEFAULT_CONFIG["asr_mode"], ("auto", "cloud", "local"))
+        self.assertEqual(DEFAULT_CONFIG["asr_cloud_model"], "whisper-large-v3")
+        self.assertTrue(bool(DEFAULT_CONFIG["hotkey_lang_cycle"]))
 
     def test_localization(self):
         ru_text = t("service_running", "ru")
         en_text = t("service_running", "en")
         self.assertEqual(ru_text, "Работает")
         self.assertEqual(en_text, "Running")
+        self.assertIn("PL", t("lang_pl", "en"))
+        self.assertIn("UK", t("lang_uk", "ru"))
+        self.assertTrue(len(t("tray_dictation_lang", "ru")) > 0)
 
     def test_security_dpapi(self):
         sample_key = "gsk_test_api_key_1234567890"
@@ -158,6 +171,13 @@ class TestDictatly(unittest.TestCase):
         self.assertIn("1,5", res_tech)
         self.assertIn("google.com", res_tech)
         self.assertIn("Конец. Новое", res_tech)
+
+        # Polish & Ukrainian diacritics must get spaced after punctuation and capitalized after sentence endings
+        pl_raw = "cześć,łódź! żółć. następne zdanie"
+        self.assertEqual(format_smart_punctuation(pl_raw, enabled=True), "Cześć, łódź! Żółć. Następne zdanie")
+
+        uk_raw = "привіт,їжак! єнот. ґанок і ще"
+        self.assertEqual(format_smart_punctuation(uk_raw, enabled=True), "Привіт, їжак! Єнот. Ґанок і ще")
 
     def test_database_concurrent_access(self):
         """Stress test SQLite database thread safety with concurrent readers and writers."""
@@ -321,6 +341,181 @@ class TestDictatly(unittest.TestCase):
             c.send("settings_test")
         t.join(timeout=1.0)
         self.assertEqual(received, ["settings_test"])
+
+    def test_database_language_and_wpm_accuracy(self):
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            db = HistoryDatabase(db_path=tmp_path)
+            db.add_entry("Cześć, wszystko w porządku", duration=2.0, source="mic", language="pl")
+            # Large file import with zero/short duration must not inflate speaking pace WPM
+            huge_file_text = " ".join(["word"] * 500)
+            db.add_entry(huge_file_text, duration=0.0, source="file", language="en")
+
+            entries = db.get_entries(page=1, page_size=5)
+            self.assertEqual(entries[1]["language"], "pl")
+            summary = db.get_analytics_summary()
+            # Only timed mic entry (4 words / 2.0s) has duration >= 0.5 and < 3.0 total, so fallback baseline 145
+            self.assertEqual(summary["avg_wpm"], 145)
+            db.close()
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    def test_transcriber_multilang_allowed_filter(self):
+        self.assertEqual(_clean_asr_output("Dziękuję za uwagę"), "")
+        self.assertEqual(_clean_asr_output("Дякую за перегляд"), "")
+        self.assertEqual(_clean_asr_output("Cześć, jak się masz?"), "Cześć, jak się masz?")
+
+        probs = [("sk", 0.52), ("pl", 0.41), ("en", 0.05), ("ru", 0.02)]
+        self.assertEqual(
+            SpeechTranscriber._pick_allowed_language(probs, {"ru", "en", "pl", "uk"}),
+            "pl",
+        )
+
+        # Simulate multi-chunk VAD switching across ru -> en -> pl -> uk in one clip
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        class DummyModel:
+            def __init__(self):
+                self.calls = []
+
+            def transcribe(self, audio, language=None, **kwargs):
+                idx = len(self.calls)
+                self.calls.append(language)
+                # Chunk 0: ru; Chunk 1: en; Chunk 2: misclassified sk -> constrained to pl; Chunk 3: uk
+                if language is None:
+                    if idx == 0:
+                        return [SimpleNamespace(text="Привет мир.")], SimpleNamespace(language="ru", all_language_probs=[("ru", 0.9)])
+                    elif idx == 1:
+                        return [SimpleNamespace(text="Hello world.")], SimpleNamespace(language="en", all_language_probs=[("en", 0.95)])
+                    elif idx == 2:
+                        # Should NOT consume these segments before switching to pl
+                        return [SimpleNamespace(text="WRONG_SK")], SimpleNamespace(
+                            language="sk",
+                            all_language_probs=[("sk", 0.51), ("pl", 0.45)],
+                        )
+                    else:
+                        return [SimpleNamespace(text="Привіт світ.")], SimpleNamespace(language="uk", all_language_probs=[("uk", 0.92)])
+                return [SimpleNamespace(text="Cześć świat.")], SimpleNamespace(language=language, all_language_probs=None)
+
+        engine = SpeechTranscriber(model_size="large-v3-turbo", device_pref="cpu")
+        engine._model = DummyModel()
+        fake_audio = np.ones(16000 * 6, dtype=np.float32) * 0.1
+        fake_chunks = [
+            {"start": 0, "end": 16000},
+            {"start": 20000, "end": 36000},
+            {"start": 40000, "end": 56000},
+            {"start": 60000, "end": 76000},
+        ]
+        with patch("faster_whisper.vad.get_speech_timestamps", return_value=fake_chunks):
+            out = engine.transcribe_audio(fake_audio, language="auto", allowed_languages=["ru", "en", "pl", "uk"])
+
+        self.assertEqual(out, "Привет мир. Hello world. Cześć świat. Привіт світ.")
+        self.assertEqual(engine.last_detected_language, "ru+en+pl+uk")
+
+    def test_hotkey_chord_does_not_misfire_single_modifier(self):
+        import ctypes
+        from src.core.hotkey import KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_KEYUP
+        mgr = GlobalHotkeyManager()
+        triggered = []
+        mgr.register_hotkey("VK_RCONTROL", lambda: triggered.append("toggle"))
+
+        # Simulate pressing Right Ctrl (extended 0xA3), pressing V (0x56), releasing V, releasing Right Ctrl
+        def send_ev(msg, vk, ext=False):
+            kb = KBDLLHOOKSTRUCT(vkCode=vk, scanCode=0, flags=(1 if ext else 0), time=0, dwExtraInfo=0)
+            mgr._hook_callback(0, msg, ctypes.addressof(kb))
+
+        send_ev(WM_KEYDOWN, 0xA3, ext=True)
+        send_ev(WM_KEYDOWN, 0x56, ext=False)
+        send_ev(WM_KEYUP, 0x56, ext=False)
+        send_ev(WM_KEYUP, 0xA3, ext=True)
+        import time as _t
+        _t.sleep(0.05)
+        self.assertEqual(triggered, [])
+
+    def test_transcriber_avg_logprob_disambiguation(self):
+        from types import SimpleNamespace
+
+        class UncertainSlavicModel:
+            def transcribe(self, audio, language=None, **kwargs):
+                if language is None:
+                    # Low confidence 'ru' (0.52) with 'pl' close behind (0.42), returning Cyrillic transliteration
+                    return (
+                        [SimpleNamespace(text="Вшистко в пожондку", avg_logprob=-0.85)],
+                        SimpleNamespace(
+                            language="ru",
+                            language_probability=0.52,
+                            all_language_probs=[("ru", 0.52), ("pl", 0.42), ("uk", 0.04)],
+                        ),
+                    )
+                if language == "pl":
+                    return (
+                        [SimpleNamespace(text="Wszystko w porządku", avg_logprob=-0.18)],
+                        SimpleNamespace(language="pl", language_probability=1.0, all_language_probs=None),
+                    )
+                return ([], SimpleNamespace(language=language, language_probability=1.0, all_language_probs=None))
+
+        engine = SpeechTranscriber(model_size="small", device_pref="cpu")
+        engine._model = UncertainSlavicModel()
+        text, lang = engine._transcribe_chunk(
+            np.ones(16000, dtype=np.float32) * 0.1,
+            lang=None,
+            allowed_set={"ru", "en", "pl", "uk"},
+        )
+        self.assertEqual(lang, "pl")
+        self.assertEqual(text, "Wszystko w porządku")
+
+    def test_cloud_transcriber_wav_and_lang_normalization(self):
+        self.assertEqual(normalize_language_code("Polish"), "pl")
+        self.assertEqual(normalize_language_code("Ukrainian"), "uk")
+        self.assertEqual(normalize_language_code("Russian"), "ru")
+        self.assertEqual(normalize_language_code("en"), "en")
+
+        # Silence trimming + WAV header check
+        padded = np.concatenate([
+            np.zeros(8000, dtype=np.float32),
+            np.ones(4000, dtype=np.float32) * 0.25,
+            np.zeros(8000, dtype=np.float32),
+        ])
+        trimmed = trim_silence_edges(padded, sample_rate=16000, pad_sec=0.1)
+        self.assertLess(len(trimmed), len(padded))
+        wav_bytes = audio_to_wav_bytes(trimmed, sample_rate=16000)
+        self.assertTrue(wav_bytes.startswith(b"RIFF"))
+        self.assertIn(b"WAVE", wav_bytes[:16])
+
+        # Mocked HTTP response (simulating Slovak misdetection constrained -> Polish retry)
+        from unittest.mock import patch, MagicMock
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.status_code = 200
+                self._payload = payload
+                self.text = ""
+
+            def json(self):
+                return self._payload
+
+        fake_client = MagicMock()
+        fake_client.__enter__.return_value = fake_client
+        fake_client.post.side_effect = [
+            FakeResp({"text": "wrong sk", "language": "slovak"}),
+            FakeResp({"text": "Wszystko dobrze", "language": "polish"}),
+        ]
+
+        cloud = CloudTranscriber(api_key="gsk_dummy")
+        with patch("src.engine.cloud_transcriber.httpx.Client", return_value=fake_client):
+            out = cloud.transcribe_audio(
+                np.ones(16000, dtype=np.float32) * 0.1,
+                language="auto",
+                allowed_languages=["ru", "en", "pl", "uk"],
+            )
+        self.assertEqual(out, "Wszystko dobrze")
+        self.assertEqual(cloud.last_detected_language, "pl")
 
 if __name__ == "__main__":
     unittest.main()

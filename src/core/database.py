@@ -34,25 +34,30 @@ class HistoryDatabase:
                         text TEXT NOT NULL,
                         duration REAL DEFAULT 0.0,
                         word_count INTEGER DEFAULT 0,
-                        source TEXT DEFAULT 'mic'
+                        source TEXT DEFAULT 'mic',
+                        language TEXT DEFAULT ''
                     )
                 """)
+                cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(transcripts)").fetchall()}
+                if "language" not in cols:
+                    self.conn.execute("ALTER TABLE transcripts ADD COLUMN language TEXT DEFAULT ''")
                 self.conn.execute("CREATE INDEX IF NOT EXISTS idx_transcripts_created ON transcripts(created_at DESC)")
 
-    def add_entry(self, text: str, duration: float = 0.0, source: str = "mic") -> int:
+    def add_entry(self, text: str, duration: float = 0.0, source: str = "mic", language: str = "") -> int:
         """Add new transcript entry and prune older entries beyond MAX_HISTORY_ENTRIES."""
         text = text.strip()
         if not text:
             return -1
         words = len(text.split())
+        lang_tag = (language or "").strip().lower()
         with self._lock:
             if not self.conn:
                 return -1
             with self.conn:
                 cur = self.conn.execute("""
-                    INSERT INTO transcripts (created_at, text, duration, word_count, source)
-                    VALUES (?, ?, ?, ?, ?)
-                """, (datetime.datetime.now().isoformat(), text, duration, words, source))
+                    INSERT INTO transcripts (created_at, text, duration, word_count, source, language)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                """, (datetime.datetime.now().isoformat(), text, duration, words, source, lang_tag))
                 new_id = cur.lastrowid
 
                 # Prune beyond MAX_HISTORY_ENTRIES
@@ -153,14 +158,22 @@ class HistoryDatabase:
             total_words = row_all[1] if row_all else 0
             total_duration = row_all[2] if row_all else 0.0
 
+            # Timed speech stats (exclude file imports and ultra-short clips so WPM stays accurate)
+            cur_wpm = self.conn.execute("""
+                SELECT COALESCE(SUM(word_count), 0), COALESCE(SUM(duration), 0.0)
+                FROM transcripts
+                WHERE duration >= 0.5 AND word_count > 0 AND source != 'file'
+            """)
+            row_wpm = cur_wpm.fetchone()
+            timed_words = row_wpm[0] if row_wpm else 0
+            timed_duration = row_wpm[1] if row_wpm else 0.0
+
         today_minutes_saved = round(today_words / 40.0, 1)
         total_minutes_saved = round(total_words / 40.0, 1)
 
         # Average words per minute (WPM)
-        if total_duration >= 5.0 and total_words > 0:
-            avg_wpm = int(round((total_words / total_duration) * 60.0))
-        elif today_duration >= 3.0 and today_words > 0:
-            avg_wpm = int(round((today_words / today_duration) * 60.0))
+        if timed_duration >= 3.0 and timed_words > 0:
+            avg_wpm = int(round((timed_words / timed_duration) * 60.0))
         else:
             avg_wpm = 145  # Standard baseline speaking rate
 
@@ -310,13 +323,13 @@ class HistoryDatabase:
                     COALESCE(SUM(word_count), 0) as total_words,
                     COALESCE(SUM(duration), 0.0) as total_duration
                 FROM transcripts
-                WHERE substr(created_at, 1, 10) >= ?
+                WHERE substr(created_at, 1, 10) >= ? AND duration >= 0.5 AND source != 'file'
                 GROUP BY day_date
             """, (start_date_str,))
             for row in cur.fetchall():
                 words = row["total_words"]
                 dur = row["total_duration"]
-                wpm = int(round((words / dur) * 60.0)) if dur >= 3.0 and words > 0 else 145
+                wpm = int(round((words / dur) * 60.0)) if dur >= 1.0 and words > 0 else 0
                 daily_map[row["day_date"]] = {"wpm": wpm, "words": words}
 
         ru_day_names = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]

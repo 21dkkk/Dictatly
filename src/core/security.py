@@ -49,7 +49,8 @@ def encrypt_secret(plaintext: str) -> str:
     if not plaintext:
         return ""
     data_bytes = plaintext.encode("utf-8")
-    in_blob = DATA_BLOB(len(data_bytes), ctypes.cast(ctypes.create_string_buffer(data_bytes), ctypes.POINTER(ctypes.c_byte)))
+    in_buf = ctypes.create_string_buffer(data_bytes)
+    in_blob = DATA_BLOB(len(data_bytes), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_byte)))
     out_blob = DATA_BLOB()
     
     success = CryptProtectData(
@@ -74,7 +75,8 @@ def decrypt_secret(encrypted_base64: str) -> str:
         return ""
     try:
         encrypted_bytes = base64.b64decode(encrypted_base64)
-        in_blob = DATA_BLOB(len(encrypted_bytes), ctypes.cast(ctypes.create_string_buffer(encrypted_bytes), ctypes.POINTER(ctypes.c_byte)))
+        in_buf = ctypes.create_string_buffer(encrypted_bytes)
+        in_blob = DATA_BLOB(len(encrypted_bytes), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_byte)))
         out_blob = DATA_BLOB()
         
         success = CryptUnprotectData(

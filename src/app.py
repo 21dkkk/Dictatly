@@ -23,7 +23,8 @@ from .core.database import HistoryDatabase
 from .core.security import decrypt_secret
 from .core.sound import play_audio_cue
 from .core.text_postprocess import apply_vocabulary, format_smart_punctuation
-from .engine.transcriber import SpeechTranscriber
+from .engine.transcriber import SpeechTranscriber, resolve_local_model_path
+from .engine.cloud_transcriber import CloudTranscriber
 from .engine.ai_cleaner import AICleaner
 from .ui.hud import RecordingHUD, HUDState
 from .ui.history_window import QuickHistoryWindow
@@ -41,6 +42,8 @@ class DictatlyApp(QObject):
     batch_finished_signal = Signal()
     open_history_signal = Signal()
     open_settings_signal = Signal()
+    cycle_language_signal = Signal()
+    tray_notify_signal = Signal(str, str)
 
     def __init__(self):
         super().__init__()
@@ -60,11 +63,19 @@ class DictatlyApp(QObject):
             model_size=self.config["whisper_model"],
             device_pref=self.config["compute_device"]
         )
+        self.cloud_transcriber = CloudTranscriber()
+        self._reload_cloud_client()
 
         self.hotkey_mgr = GlobalHotkeyManager()
 
-        # Pre-warm Whisper model in background thread
-        threading.Thread(target=self.transcriber.load_model, daemon=True).start()
+        # Pre-warm local Whisper only when local mode is selected or weights are already cached offline
+        asr_mode = self.config.get("asr_mode", "auto")
+        should_prewarm_local = (
+            asr_mode == "local"
+            or (asr_mode == "auto" and not self.cloud_transcriber.is_configured() and resolve_local_model_path(self.config["whisper_model"]) is not None)
+        )
+        if should_prewarm_local:
+            threading.Thread(target=self.transcriber.load_model, daemon=True).start()
 
         # UI Components
         self.hud = RecordingHUD(
@@ -76,6 +87,9 @@ class DictatlyApp(QObject):
         self.settings_window: Optional[SettingsWindow] = None
         self.tray = SystemTrayManager(self.config)
         self.target_hwnd: Optional[int] = None
+        self._dictation_lock = threading.Lock()
+        self._dictation_session_id = 0
+        self._batch_running = False
 
         # Wire Signals
         self.hud_state_signal.connect(self.hud.set_state)
@@ -86,11 +100,14 @@ class DictatlyApp(QObject):
 
         self.open_history_signal.connect(self.toggle_history)
         self.open_settings_signal.connect(self.show_settings)
+        self.cycle_language_signal.connect(self._cycle_dictation_language)
+        self.tray_notify_signal.connect(self.tray.show_notification)
 
         # Connect Tray Actions
         self.tray.open_settings_requested.connect(self.show_settings)
         self.tray.open_history_requested.connect(self.toggle_history)
         self.tray.toggle_pause_requested.connect(self._on_pause_hotkeys_toggled)
+        self.tray.dictation_language_changed.connect(self._on_tray_dictation_lang_changed)
         self.tray.toggle_dictation_requested.connect(self.toggle_dictation)
         self.tray.exit_requested.connect(self.exit_app)
 
@@ -149,6 +166,11 @@ class DictatlyApp(QObject):
         if hist_key:
             self.hotkey_mgr.register_hotkey(hist_key, self.open_history_signal.emit)
 
+        # 4. Cycle Dictation Language Hotkey
+        lang_key = self.config.get("hotkey_lang_cycle", "VK_RMENU+VK_RSHIFT")
+        if lang_key:
+            self.hotkey_mgr.register_hotkey(lang_key, self.cycle_language_signal.emit)
+
     def _on_audio_error(self, err_msg: str):
         """Surfaces audio hardware failure notifications to the system tray."""
         lang = self.config.get("interface_language", "ru")
@@ -176,40 +198,44 @@ class DictatlyApp(QObject):
 
     def _start_dictation(self):
         """Starts audio recording and displays HUD at caret position."""
-        if self.audio.is_recording:
-            return
+        with self._dictation_lock:
+            if self.audio.is_recording:
+                return
+            self._dictation_session_id += 1
 
-        # Arm silence timeout
-        self.audio.on_silence_timeout = self._on_silence_timeout
+            # Arm silence timeout
+            self.audio.on_silence_timeout = self._on_silence_timeout
 
-        # Capture target window handle right when dictation begins
-        import ctypes
-        self.target_hwnd = ctypes.windll.user32.GetForegroundWindow()
+            # Capture target window handle right when dictation begins
+            import ctypes
+            self.target_hwnd = ctypes.windll.user32.GetForegroundWindow()
 
-        # Find caret position
-        cx, cy = get_caret_screen_position()
-        self.hud_position_signal.emit(cx, cy)
-        self.hud_state_signal.emit(HUDState.RECORDING)
+            # Find caret position
+            cx, cy = get_caret_screen_position()
+            self.hud_position_signal.emit(cx, cy)
+            self.hud_state_signal.emit(HUDState.RECORDING)
 
-        started = self.audio.start()
-        if not started:
-            self.hud_state_signal.emit(HUDState.IDLE)
-            lang = self.config.get("interface_language", "ru")
-            msg = "Не удалось открыть аудиоустройство записи." if lang == "ru" else "Could not open audio capture device."
-            self.tray.show_notification("Dictatly", msg)
-        else:
-            self.hotkey_mgr.on_escape_pressed = self._cancel_dictation
-            play_audio_cue("start", enabled=self.config.get("sound_effects_enabled", True))
+            started = self.audio.start()
+            if not started:
+                self.hud_state_signal.emit(HUDState.IDLE)
+                lang = self.config.get("interface_language", "ru")
+                msg = "Не удалось открыть аудиоустройство записи." if lang == "ru" else "Could not open audio capture device."
+                self.tray.show_notification("Dictatly", msg)
+            else:
+                self.hotkey_mgr.on_escape_pressed = self._cancel_dictation
+                play_audio_cue("start", enabled=self.config.get("sound_effects_enabled", True))
 
     def _cancel_dictation(self):
         """Instantly cancels and discards the active dictation recording via Escape."""
-        if not self.audio.is_recording:
-            return
-        print("[App] Dictation cancelled via Escape key.")
-        self.hotkey_mgr.on_escape_pressed = None
-        self.audio.stop()
-        self.hud_state_signal.emit(HUDState.IDLE)
-        play_audio_cue("stop", enabled=self.config.get("sound_effects_enabled", True))
+        with self._dictation_lock:
+            if not self.audio.is_recording:
+                return
+            self._dictation_session_id += 1
+            print("[App] Dictation cancelled via Escape key.")
+            self.hotkey_mgr.on_escape_pressed = None
+            self.audio.stop()
+            self.hud_state_signal.emit(HUDState.IDLE)
+            play_audio_cue("stop", enabled=self.config.get("sound_effects_enabled", True))
 
     def _on_pause_hotkeys_toggled(self, paused: bool):
         """Pauses or resumes global hotkeys (for gaming, calls, etc.)."""
@@ -221,16 +247,67 @@ class DictatlyApp(QObject):
         msg = t("tray_hotkeys_paused" if paused else "tray_hotkeys_resumed", lang)
         self.tray.show_notification(title, msg)
 
+    def _resolve_cloud_asr_key(self) -> str:
+        """Resolve Cloud ASR key, optionally reusing AI Cleanup Groq key when both target Groq."""
+        key = decrypt_secret(self.config.get("asr_api_key_encrypted", ""))
+        if key:
+            return key
+        asr_url = (self.config.get("asr_cloud_base_url") or "").lower()
+        ai_url = (self.config.get("ai_base_url") or "").lower()
+        if "groq.com" in asr_url and "groq.com" in ai_url:
+            return decrypt_secret(self.config.get("ai_api_key_encrypted", ""))
+        return ""
+
+    def _reload_cloud_client(self):
+        self.cloud_transcriber.configure(
+            base_url=self.config.get("asr_cloud_base_url", "https://api.groq.com/openai/v1"),
+            model=self.config.get("asr_cloud_model", "whisper-large-v3"),
+            api_key=self._resolve_cloud_asr_key(),
+        )
+
+    @Slot()
+    def _cycle_dictation_language(self):
+        """Cycle dictation language across Auto -> active languages (RU/EN/PL/UK)."""
+        pool = [c for c in (self.config.get("auto_languages") or ["ru", "en", "pl", "uk"]) if c]
+        if not pool:
+            pool = ["ru", "en", "pl", "uk"]
+        cycle = ["auto"] + pool
+        cur = self.config.get("dictation_language", "auto")
+        next_idx = (cycle.index(cur) + 1) % len(cycle) if cur in cycle else 0
+        next_lang = cycle[next_idx]
+        self.config["dictation_language"] = next_lang
+        self.config.save()
+        self.tray.update_language()
+
+        ui_lang = self.config.get("interface_language", "ru")
+        key_name = "lang_auto" if next_lang == "auto" else f"lang_{next_lang}"
+        self.tray.show_notification("Dictatly", f"{t('dictation_language', ui_lang)}: {t(key_name, ui_lang)}")
+
+    def _on_tray_dictation_lang_changed(self, lang_code: str):
+        """Quickly switch dictation language from the system tray."""
+        self.config["dictation_language"] = lang_code
+        self.config.save()
+        self.tray.update_language()
+
+    def _on_watchdog_timeout(self, session_id: int):
+        """Reset HUD only if this dictation session is still the active one."""
+        if session_id == self._dictation_session_id and not self.audio.is_recording:
+            self.hud_state_signal.emit(HUDState.IDLE)
+
     def _finish_dictation(self, inverted_enter: bool = False):
         """Stops recording, runs ASR, AI cleaning, and text injection."""
-        if not self.audio.is_recording:
-            return
+        with self._dictation_lock:
+            if not self.audio.is_recording:
+                return
 
-        self.hotkey_mgr.on_escape_pressed = None
-        play_audio_cue("stop", enabled=self.config.get("sound_effects_enabled", True))
+            self._dictation_session_id += 1
+            session_id = self._dictation_session_id
 
-        duration = self.audio.recording_duration
-        audio_data = self.audio.stop()
+            self.hotkey_mgr.on_escape_pressed = None
+            play_audio_cue("stop", enabled=self.config.get("sound_effects_enabled", True))
+
+            duration = self.audio.recording_duration
+            audio_data = self.audio.stop()
 
         if audio_data is None:
             print(f"[App] Audio clip duration too short ({duration:.2f}s < 0.25s). Discarding.")
@@ -241,8 +318,9 @@ class DictatlyApp(QObject):
         # Show transcribing spinner
         self.hud_state_signal.emit(HUDState.TRANSCRIBING)
 
-        # Fail-safe watchdog: guarantee HUD resets to IDLE even if worker hangs or crashes
-        watchdog = threading.Timer(20.0, lambda: self.hud_state_signal.emit(HUDState.IDLE))
+        # Fail-safe watchdog scaled by recording length and tied to session_id
+        watchdog_sec = max(30.0, duration * 2.5 + 20.0)
+        watchdog = threading.Timer(watchdog_sec, lambda sid=session_id: self._on_watchdog_timeout(sid))
         watchdog.daemon = True
         watchdog.start()
 
@@ -262,16 +340,40 @@ class DictatlyApp(QObject):
         if cur_fg and cur_fg not in (hud_hwnd, settings_hwnd, history_hwnd):
             target_hwnd = cur_fg
 
+        def _transcribe_audio_hybrid(audio_buf, lang_code: str, allowed: List[str]) -> tuple:
+            asr_mode = self.config.get("asr_mode", "auto")
+            if asr_mode in ("auto", "cloud") and self.cloud_transcriber.is_configured():
+                cloud_text = self.cloud_transcriber.transcribe_audio(
+                    audio_buf,
+                    language=lang_code,
+                    allowed_languages=allowed,
+                )
+                if cloud_text is not None:
+                    return cloud_text, self.cloud_transcriber.last_detected_language
+                if asr_mode == "cloud":
+                    ui_lang = self.config.get("interface_language", "ru")
+                    err_prefix = "Ошибка Cloud ASR" if ui_lang == "ru" else "Cloud ASR error"
+                    self.tray_notify_signal.emit("Dictatly", f"{err_prefix}: {self.cloud_transcriber.last_error}")
+                    return "", ""
+                print(f"[App] Cloud ASR failed ({self.cloud_transcriber.last_error}), falling back to local Whisper.")
+            local_text = self.transcriber.transcribe_audio(
+                audio_buf,
+                language=lang_code,
+                allowed_languages=allowed,
+            )
+            return local_text, self.transcriber.last_detected_language
+
         def worker():
             try:
-                # 1. Local ASR
+                # 1. ASR (Cloud Free Groq or Local Whisper)
                 lang = self.config["dictation_language"]
-                text = self.transcriber.transcribe_audio(audio_data, language=lang)
+                allowed_langs = self.config.get("auto_languages", ["ru", "en", "pl", "uk"])
+                text, detected_lang = _transcribe_audio_hybrid(audio_data, lang, allowed_langs)
                 if not text:
                     print("[App] Transcription produced no text.")
                     return
 
-                print(f"[App] Recognized: {repr(text)}")
+                print(f"[App] Recognized ({detected_lang or lang}): {repr(text)}")
 
                 # 2. Optional AI text cleanup
                 if self.config["ai_cleanup_enabled"]:
@@ -296,16 +398,18 @@ class DictatlyApp(QObject):
                 inject_text(text, suffix_mode=suffix, press_enter=press_enter, target_hwnd=target_hwnd)
 
                 # 5. Save to history database
-                self.db.add_entry(text, duration=duration, source="mic")
+                self.db.add_entry(text, duration=duration, source="mic", language=detected_lang)
 
-                # 6. Success state on HUD
-                self.hud_state_signal.emit(HUDState.SUCCESS)
-                time.sleep(0.24)
+                # 6. Success state on HUD (only if no newer session started)
+                if session_id == self._dictation_session_id and not self.audio.is_recording:
+                    self.hud_state_signal.emit(HUDState.SUCCESS)
+                    time.sleep(0.24)
             except Exception as e:
                 print(f"[App] Error in dictation worker: {e}")
             finally:
                 watchdog.cancel()
-                self.hud_state_signal.emit(HUDState.IDLE)
+                if session_id == self._dictation_session_id and not self.audio.is_recording:
+                    self.hud_state_signal.emit(HUDState.IDLE)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -380,15 +484,24 @@ class DictatlyApp(QObject):
         )
         self.audio.silence_timeout_seconds = float(self.config.get("silence_timeout_seconds", 0))
         self.tray.update_language()
+        if self.history_window:
+            self.history_window.retranslate_ui()
         self._register_all_hotkeys()
+        self._reload_cloud_client()
 
-        # Update model if changed
+        # Update local model only if local mode or fallback is active
+        asr_mode = self.config.get("asr_mode", "auto")
         if (self.transcriber.model_size != self.config["whisper_model"] or
             self.transcriber.device_pref != self.config["compute_device"]):
-            self.transcriber.model_size = self.config["whisper_model"]
-            self.transcriber.device_pref = self.config["compute_device"]
-            self.transcriber._model = None
-            threading.Thread(target=self.transcriber.load_model, daemon=True).start()
+            if asr_mode == "local" or (asr_mode == "auto" and not self.cloud_transcriber.is_configured()):
+                self.transcriber.reload_config(
+                    self.config["whisper_model"],
+                    self.config["compute_device"],
+                )
+            else:
+                self.transcriber.model_size = self.config["whisper_model"]
+                self.transcriber.device_pref = self.config["compute_device"]
+                self.transcriber._model = None
 
     def _on_restart_app_requested(self):
         """Handler for restart requested from Settings."""
@@ -531,9 +644,11 @@ class DictatlyApp(QObject):
 
     def _start_batch_transcribe(self, file_paths: List[str]):
         """Processes drag & dropped audio files."""
-        if not file_paths or not self.history_window:
+        if not file_paths or not self.history_window or self._batch_running:
             return
 
+        self._batch_running = True
+        self.history_window.set_batch_busy(True)
         self.history_window.progress_bar.setVisible(True)
         self.history_window.progress_bar.setValue(0)
         lang = self.config["interface_language"]
@@ -541,37 +656,62 @@ class DictatlyApp(QObject):
 
         export_dir = Path(self.config["export_folder"])
         export_dir.mkdir(parents=True, exist_ok=True)
+        allowed_langs = self.config.get("auto_languages", ["ru", "en", "pl", "uk"])
 
         def worker():
-            total = len(file_paths)
-            for idx, fpath in enumerate(file_paths):
-                path_obj = Path(fpath)
-                
-                def on_file_prog(prog: float):
-                    self.batch_progress_signal.emit(idx + 1, total, prog)
+            try:
+                total = len(file_paths)
+                for idx, fpath in enumerate(file_paths):
+                    path_obj = Path(fpath)
 
-                text = self.transcriber.transcribe_file(
-                    fpath,
-                    language=self.config["dictation_language"],
-                    on_progress=on_file_prog
-                )
-                
-                if text:
-                    replacements = self.config.get("custom_replacements", {})
-                    text = apply_vocabulary(text, replacements)
-                    text = format_smart_punctuation(text, enabled=self.config.get("smart_punctuation_enabled", True))
+                    def on_file_prog(prog: float):
+                        self.batch_progress_signal.emit(idx + 1, total, prog)
 
-                    # Save .txt file in export folder
-                    out_txt = export_dir / f"{path_obj.stem}.txt"
-                    try:
-                        out_txt.write_text(text, encoding="utf-8")
-                    except Exception as e:
-                        print(f"[Batch] Error writing {out_txt}: {e}")
+                    asr_mode = self.config.get("asr_mode", "auto")
+                    text = None
+                    detected_lang = ""
+                    file_dur = 0.0
+                    if asr_mode in ("auto", "cloud") and self.cloud_transcriber.is_configured():
+                        text = self.cloud_transcriber.transcribe_file(
+                            fpath,
+                            language=self.config["dictation_language"],
+                            allowed_languages=allowed_langs,
+                        )
+                        if text is not None:
+                            detected_lang = self.cloud_transcriber.last_detected_language
+                            file_dur = self.cloud_transcriber.last_file_duration
+                            on_file_prog(1.0)
+                    if text is None and asr_mode != "cloud":
+                        text = self.transcriber.transcribe_file(
+                            fpath,
+                            language=self.config["dictation_language"],
+                            on_progress=on_file_prog,
+                            allowed_languages=allowed_langs,
+                        )
+                        detected_lang = self.transcriber.last_detected_language
+                        file_dur = self.transcriber.last_file_duration
 
-                    # Add to history
-                    self.db.add_entry(text, duration=0.0, source="file")
+                    if text:
+                        replacements = self.config.get("custom_replacements", {})
+                        text = apply_vocabulary(text, replacements)
+                        text = format_smart_punctuation(text, enabled=self.config.get("smart_punctuation_enabled", True))
 
-            self.batch_finished_signal.emit()
+                        # Save .txt file in export folder
+                        out_txt = export_dir / f"{path_obj.stem}.txt"
+                        try:
+                            out_txt.write_text(text, encoding="utf-8")
+                        except Exception as e:
+                            print(f"[Batch] Error writing {out_txt}: {e}")
+
+                        # Add to history with detected language and audio duration
+                        self.db.add_entry(
+                            text,
+                            duration=file_dur,
+                            source="file",
+                            language=detected_lang,
+                        )
+            finally:
+                self.batch_finished_signal.emit()
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -581,8 +721,10 @@ class DictatlyApp(QObject):
             self.history_window.progress_bar.setValue(percent)
 
     def _on_batch_finished(self):
+        self._batch_running = False
         lang = self.config["interface_language"]
         if self.history_window:
+            self.history_window.set_batch_busy(False)
             self.history_window.progress_bar.setVisible(False)
             sub_hint = t("batch_drop_sub_finished", lang)
             self.history_window.drop_zone.set_text(t("batch_import_hint", lang), sub_hint)

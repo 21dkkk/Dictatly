@@ -5,7 +5,7 @@
 [CmdletBinding()]
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Dictatly"),
-    [string]$Model = "large-v3-turbo",
+    [string]$Model = "small",
     [switch]$SkipModel,
     [switch]$NonInteractive
 )
@@ -142,6 +142,13 @@ Write-Notice "Upgrading pip..."
 
 Write-Notice "Installing PySide6, Faster-Whisper, PyWin32..."
 & $venvPip install -r (Join-Path $InstallDir "requirements.txt") --quiet
+
+# Install CUDA cuBLAS runtime only when NVIDIA GPU is detected (saves ~915 MB on CPU/Cloud systems)
+$hasNvidiaGpu = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "*NVIDIA*" }
+if ($hasNvidiaGpu) {
+    Write-Notice "NVIDIA GPU detected - installing CUDA cuBLAS acceleration..."
+    & $venvPip install nvidia-cublas-cu12 --quiet
+}
 
 # Compile native C# launcher
 $launcherExe = Join-Path $InstallDir "Dictatly.exe"

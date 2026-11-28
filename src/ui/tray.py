@@ -4,7 +4,7 @@ Provides tray icon, status notifications, and quick action context menu.
 """
 
 from PySide6.QtCore import Qt, Signal, QObject
-from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QPen
+from PySide6.QtGui import QIcon, QPixmap, QPainter, QColor, QPen, QActionGroup
 from PySide6.QtWidgets import QSystemTrayIcon, QMenu
 from ..localization import t
 from ..config import AppConfig
@@ -49,6 +49,7 @@ class SystemTrayManager(QObject):
     open_history_requested = Signal()
     toggle_dictation_requested = Signal()
     toggle_pause_requested = Signal(bool)
+    dictation_language_changed = Signal(str)
     exit_requested = Signal()
 
     def __init__(self, config: AppConfig):
@@ -112,13 +113,32 @@ class SystemTrayManager(QObject):
         act_history = self.menu.addAction(t("tray_open_history", lang))
         act_history.triggered.connect(self.open_history_requested.emit)
 
+        # Dictation Language Submenu
+        self.lang_menu = self.menu.addMenu(t("tray_dictation_lang", lang))
+        self.lang_group = QActionGroup(self)
+        self.lang_group.setExclusive(True)
+        cur_dict_lang = self.config.get("dictation_language", "auto")
+        for code, key in [
+            ("auto", "lang_auto"),
+            ("ru", "lang_ru"),
+            ("en", "lang_en"),
+            ("pl", "lang_pl"),
+            ("uk", "lang_uk"),
+        ]:
+            act_lang = self.lang_menu.addAction(t(key, lang))
+            act_lang.setCheckable(True)
+            act_lang.setChecked(cur_dict_lang == code)
+            act_lang.setData(code)
+            act_lang.triggered.connect(lambda _checked=False, c=code: self.dictation_language_changed.emit(c))
+            self.lang_group.addAction(act_lang)
+
         self.menu.addSeparator()
 
         # Pause Global Hotkeys (Gaming / Calls)
         self.act_pause = self.menu.addAction(t("tray_pause_hotkeys", lang))
         self.act_pause.setCheckable(True)
         self.act_pause.setChecked(was_paused)
-        self.act_pause.toggled.connect(self.toggle_pause_requested.emit)
+        self.act_pause.toggled.connect(self._on_pause_action_toggled)
 
         # Toggle Dictation
         act_toggle = self.menu.addAction(t("tray_toggle_dictation", lang))
@@ -130,11 +150,16 @@ class SystemTrayManager(QObject):
         act_exit = self.menu.addAction(t("tray_exit", lang))
         act_exit.triggered.connect(self.exit_requested.emit)
 
+    def _on_pause_action_toggled(self, paused: bool):
+        self.tray.setIcon(create_tray_icon(not paused))
+        self.toggle_pause_requested.emit(paused)
+
     def set_paused(self, paused: bool):
         if hasattr(self, "act_pause"):
             self.act_pause.blockSignals(True)
             self.act_pause.setChecked(paused)
             self.act_pause.blockSignals(False)
+        self.tray.setIcon(create_tray_icon(not paused))
 
     def _on_tray_activated(self, reason):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):

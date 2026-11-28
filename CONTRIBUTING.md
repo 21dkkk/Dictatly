@@ -65,7 +65,7 @@ python tests/test_ui.py
 ### Modular Separation
 
 - **`src/core/`**: Platform-level integrations (Win32 low-level hooks, caret tracking, text injection via clipboard simulation, audio stream capture, SQLite history database, DPAPI encryption). Keep UI-agnostic.
-- **`src/engine/`**: Speech recognition (`faster-whisper`) and optional text post-processing (`httpx`).
+- **`src/engine/`**: Local speech recognition (`faster-whisper`), Cloud STT client (`cloud_transcriber.py` via `httpx`), and optional AI text post-processing (`ai_cleaner.py`).
 - **`src/ui/`**: PySide6 widgets (floating HUD, settings panel, quick history, system tray).
 - **`src/localization.py`**: Dictionary for bilingual (RU / EN) string lookup.
 

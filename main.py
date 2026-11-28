@@ -36,7 +36,7 @@ def setup_cuda_paths():
         candidate_roots = [
             Path(sys.prefix) / "Lib" / "site-packages",
             Path(sys.base_prefix) / "Lib" / "site-packages",
-            Path(r"F:\Coding\Dictatly\venv\Lib\site-packages"),
+            BASE_DIR / "venv" / "Lib" / "site-packages",
         ]
         local_app = os.environ.get("LOCALAPPDATA")
         if local_app:

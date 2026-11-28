@@ -8,9 +8,10 @@ import httpx
 from typing import Optional, Tuple
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are an expert transcription editor for voice dictation. "
+    "You are an expert transcription editor for multilingual voice dictation (Russian, English, Polish, Ukrainian, and other languages). "
     "Your job is to fix punctuation, capitalization, formatting, numbers, and obvious phonetic speech recognition errors "
-    "while strictly preserving the user's exact wording, meaning, language, and tone. "
+    "while strictly preserving the user's exact wording, meaning, original language(s), and tone. "
+    "NEVER translate text between languages — keep Russian, English, Polish, Ukrainian, or mixed-language phrases in their original scripts. "
     "Do NOT add conversational commentary, do NOT add introductory text, and do NOT wrap output in quotation marks. "
     "Output ONLY the cleaned, finalized transcript."
 )
@@ -19,7 +20,7 @@ class AICleaner:
     def __init__(self, base_url: str = "https://api.groq.com/openai/v1",
                  model: str = "openai/gpt-oss-20b",
                  api_key: str = "",
-                 timeout: float = 4.0):
+                 timeout: float = 8.0):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
@@ -73,7 +74,7 @@ class AICleaner:
                 {"role": "user", "content": text}
             ],
             "temperature": 0.1,
-            "max_tokens": max(150, len(text.split()) * 3)
+            "max_tokens": max(256, len(text.split()) * 5)
         }
 
         try:

@@ -184,12 +184,14 @@ class AudioRecorder:
         if self.on_volume_level:
             self.on_volume_level(norm_vol)
 
-        # Check silence timeout
-        if (
+        # Check silence timeout or hard safety cap on recording duration
+        max_reached = (now - self._start_time) >= MAX_RECORDING_SECONDS
+        silence_reached = (
             self.silence_timeout_seconds > 0
             and (now - self._start_time) > 2.0
             and (now - self._last_sound_time) >= self.silence_timeout_seconds
-        ):
+        )
+        if max_reached or silence_reached:
             if self.on_silence_timeout:
                 cb = self.on_silence_timeout
                 self.on_silence_timeout = None

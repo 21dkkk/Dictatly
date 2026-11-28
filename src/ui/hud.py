@@ -147,7 +147,15 @@ class CapsulePreviewCanvas(QWidget):
         self.timer = QTimer(self)
         self.timer.setInterval(24)
         self.timer.timeout.connect(self._on_tick)
-        self.timer.start()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self.timer.isActive():
+            self.timer.start()
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
 
     def set_size_mode(self, size_mode: str):
         self.size_mode = size_mode
